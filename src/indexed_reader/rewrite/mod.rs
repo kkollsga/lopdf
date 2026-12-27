@@ -419,7 +419,7 @@ impl IndexedReader {
         if index.recovered {
             return Err(RewriteError::RecoveredIndex);
         }
-        if self.is_encrypted() {
+        if crypto::validate_writable_encryption(self).is_err() {
             return Err(RewriteError::Encrypted);
         }
         if index.chain.has_loop {
@@ -641,6 +641,12 @@ impl<'r, 'c> RewriteChanges<'r, 'c> {
     }
 
     fn check_writable(&self, id: crate::ObjectId) -> RewriteResult<u16> {
+        if self.reader.index.encrypt_object_id.is_some_and(|enc| enc.0 == id.0) {
+            return Err(RewriteError::InvalidObject {
+                id,
+                reason: "the /Encrypt dictionary can't be replaced in a rewrite",
+            });
+        }
         if let Some(change) = self.objects.get(&id.0) {
             let generation = match change {
                 Change::Reserved => 0,

@@ -196,7 +196,7 @@ impl IndexedReader {
         if index.recovered {
             return Err(AppendError::RecoveredIndex);
         }
-        if self.is_encrypted() {
+        if crypto::validate_writable_encryption(self).is_err() {
             return Err(AppendError::Encrypted);
         }
         if index.source_origin != 0 {
@@ -270,7 +270,8 @@ impl IndexedReader {
         }
         drop((before, after));
 
-        let reader = Self::open_shared(appended, self.options.clone())?;
+        let reader = crypto::open_verified_output(self, appended)
+            .map_err(|reason| AppendError::VerificationFailed { reason })?;
         let index = &reader.index;
         if index.recovered {
             return failed("it needed a rescan to open");
@@ -614,8 +615,18 @@ impl<'r, W: AppendOutput> AppendWriter<'r, W> {
     pub fn write_object(&mut self, id: crate::ObjectId, object: &Object) -> AppendResult<AppendedObject> {
         self.check_writable(id)?;
         check_object(id, object, 0, true)?;
+        let encrypted;
+        let to_write = if let Some(state) = self.reader.index.encryption_state.as_ref() {
+            let mut copy = object.clone();
+            crypto::encrypt_object(state, self.reader.index.encrypt_object_id, id, &mut copy)
+                .map_err(|_| AppendError::Encrypted)?;
+            encrypted = copy;
+            &encrypted
+        } else {
+            object
+        };
         let start = self.begin_object(id)?;
-        match object {
+        match to_write {
             Object::Stream(stream) => {
                 self.emit_stream_head(id, &stream.dict, stream.content.len() as u64)?;
                 self.emit(&stream.content)?;
@@ -639,6 +650,46 @@ impl<'r, W: AppendOutput> AppendWriter<'r, W> {
     ) -> AppendResult<AppendedObject> {
         self.check_writable(id)?;
         check_dictionary(id, dict, 1)?;
+        if let Some(state) = self.reader.index.encryption_state.as_ref() {
+            let encrypted_len = crypto::encrypted_stream_length(state, dict, length)
+                .map_err(|_| AppendError::Encrypted)?;
+            let mut encrypted_dict = dict.clone();
+            crypto::encrypt_dictionary(state, id, &mut encrypted_dict)
+                .map_err(|_| AppendError::Encrypted)?;
+            let start = self.begin_object(id)?;
+            self.emit_stream_head(id, &encrypted_dict, encrypted_len)?;
+            let mut buffer = vec![0_u8; COPY_CHUNK_BYTES];
+            let copy_result = crypto::copy_encrypted_from_reader(
+                state,
+                id,
+                dict,
+                length,
+                content,
+                &mut buffer,
+                |bytes| self.emit(bytes),
+            );
+            match copy_result {
+                Ok(_) => {}
+                Err(crypto::StreamCopyError::LengthMismatch) => {
+                    self.abandoned = true;
+                    return Err(AppendError::StreamLengthMismatch { id, declared: length });
+                }
+                Err(crypto::StreamCopyError::Crypto) => {
+                    self.abandoned = true;
+                    return Err(AppendError::Encrypted);
+                }
+                Err(crypto::StreamCopyError::Io(error)) => {
+                    self.abandoned = true;
+                    return Err(error.into());
+                }
+                Err(crypto::StreamCopyError::Emit(error)) => {
+                    self.abandoned = true;
+                    return Err(error);
+                }
+            }
+            self.emit(b"\nendstream")?;
+            return self.end_object(id, start);
+        }
         let start = self.begin_object(id)?;
         self.emit_stream_head(id, dict, length)?;
         let mut buffer = vec![0_u8; COPY_CHUNK_BYTES];
@@ -716,6 +767,12 @@ impl<'r, W: AppendOutput> AppendWriter<'r, W> {
         }
         if id.0 == 0 {
             return Err(AppendError::UnknownObject { id });
+        }
+        if self.reader.index.encrypt_object_id.is_some_and(|enc| enc.0 == id.0) {
+            return Err(AppendError::InvalidObject {
+                id,
+                reason: "the /Encrypt dictionary can't be replaced in an incremental update",
+            });
         }
         self.check_room()?;
         let generation = match self.reader.index.locations.get(&id.0) {

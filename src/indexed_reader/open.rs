@@ -1035,6 +1035,35 @@ impl IndexedReader {
         Ok(reader)
     }
 
+    /// Open a shared source without running password authentication. Used only by
+    /// `crypto::open_verified_output` when re-opening a file just written by an
+    /// already-authenticated reader.
+    pub(super) fn open_unauthenticated_shared(
+        source: Arc<dyn RandomAccessSource>, mut options: IndexedReaderOptions,
+    ) -> IndexedReaderResult<Self> {
+        let index = PdfIndex::open_limited(Arc::clone(&source), options.max_xref_sections)?;
+        let limits = ResolverLimits::from(&options);
+        let _ = options.password.take();
+        Ok(Self {
+            source,
+            cached_source: None,
+            index: Arc::new(index),
+            limits,
+            options,
+            object_cache: None,
+            object_stream_cache: None,
+            cache_counters: None,
+        })
+    }
+
+    pub(super) fn install_verified_encryption(
+        &mut self, state: EncryptionState, encrypt_object_id: Option<crate::ObjectId>,
+    ) {
+        let index = Arc::get_mut(&mut self.index).expect("index is not shared during verified open");
+        index.encryption_state = Some(state);
+        index.encrypt_object_id = encrypt_object_id;
+    }
+
     /// Open a source with explicit reader limits and a bounded cache budget.
     pub fn open_cached<S: RandomAccessSource>(
         source: S, options: IndexedReaderOptions, cache_options: IndexedReaderCacheOptions,

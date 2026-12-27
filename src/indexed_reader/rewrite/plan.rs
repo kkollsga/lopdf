@@ -399,6 +399,12 @@ impl<'c> Plan<'c> {
             return Err(RewriteError::InvalidRoot);
         }
         for number in &removed_objects {
+            if reader.index.encrypt_object_id.is_some_and(|(enc_num, _)| enc_num == *number) {
+                return Err(RewriteError::InvalidObject {
+                    id: reader.index.encrypt_object_id.unwrap(),
+                    reason: "the /Encrypt dictionary can't be removed in a rewrite",
+                });
+            }
             plan.dead.set(*number);
         }
         if plan.dead.get(root) {
@@ -622,7 +628,14 @@ impl<'c> Plan<'c> {
         };
         self.charge(u64::try_from(parsed.consumed).unwrap_or(u64::MAX))?;
         let Some(prefix) = parsed.stream_prefix else {
-            return Ok(Some(Loaded::Plain(parsed.object)));
+            let mut object = parsed.object;
+            if let Some(state) = self.view.index.encryption_state.as_ref()
+                && self.view.index.encrypt_object_id != Some(id)
+            {
+                crate::encryption::decrypt_object(state, id, &mut object)
+                    .map_err(|error| unreadable(IndexedReaderError::Encryption(error.into())))?;
+            }
+            return Ok(Some(Loaded::Plain(object)));
         };
         let stream_start = body_offset
             .checked_add(u64::try_from(parsed.consumed).unwrap_or(u64::MAX))
@@ -643,24 +656,24 @@ impl<'c> Plan<'c> {
             &mut state,
             StreamSpanPolicy::Encoded(self.view.limits.max_encoded_stream_bytes),
         );
-        match metadata {
+        let mut loaded = match metadata {
             Ok(FramedStreamMetadata::Span {
                 dictionary,
                 encoded_start,
                 encoded_len,
-            }) => Ok(Some(Loaded::Stream(
+            }) => Loaded::Stream(
                 dictionary,
                 StreamBody::Source {
                     start: encoded_start,
                     length: encoded_len,
                 },
-            ))),
+            ),
             Err(StreamMetadataError::EncodedLimit { id, length, limit }) => {
-                Err(unreadable(IndexedReaderError::StreamLimitExceeded {
+                return Err(unreadable(IndexedReaderError::StreamLimitExceeded {
                     id,
                     length,
                     limit,
-                }))
+                }));
             }
             Err(error) => {
                 let error = error.into_reader_error();
@@ -668,21 +681,32 @@ impl<'c> Plan<'c> {
                     (
                         IndexedReaderError::MissingEndstream { .. } | IndexedReaderError::NegativeStreamLength { .. },
                         Some(dictionary),
-                    ) => self
-                        .stream_by_scanning(id, dictionary, stream_start, source_len)
-                        .map(Some),
-                    _ => Err(unreadable(error)),
+                    ) => self.stream_by_scanning(id, dictionary, stream_start, source_len)?,
+                    _ => return Err(unreadable(error)),
                 }
             }
             // A wrong /Length. PDFium looks for `endstream`, so what it draws comes from there, and the new file has to hold the same bytes.
             Ok(
                 FramedStreamMetadata::MissingLength { dictionary, .. }
                 | FramedStreamMetadata::Scalar(Object::Dictionary(dictionary)),
-            ) => self
-                .stream_by_scanning(id, dictionary, stream_start, source_len)
-                .map(Some),
-            Ok(FramedStreamMetadata::Scalar(object)) => Ok(Some(Loaded::Plain(object))),
+            ) => self.stream_by_scanning(id, dictionary, stream_start, source_len)?,
+            Ok(FramedStreamMetadata::Scalar(object)) => Loaded::Plain(object),
+        };
+        if let Some(enc_state) = self.view.index.encryption_state.as_ref()
+            && self.view.index.encrypt_object_id != Some(id)
+        {
+            match &mut loaded {
+                Loaded::Plain(object) => {
+                    crate::encryption::decrypt_object(enc_state, id, object)
+                        .map_err(|error| unreadable(IndexedReaderError::Encryption(error.into())))?;
+                }
+                Loaded::Stream(dict, _) => {
+                    crypto::decrypt_dictionary(enc_state, id, dict)
+                        .map_err(|error| unreadable(IndexedReaderError::Encryption(error.into())))?;
+                }
+            }
         }
+        Ok(Some(loaded))
     }
 
     /// Look for an object's header within a few KiB of where its entry says it is, the way a viewer that rebuilds would find it, and frame it there.

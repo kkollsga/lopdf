@@ -45,7 +45,7 @@ struct OpenObjectStream {
     body: Vec<u8>,
 }
 
-struct Output<W: Write> {
+struct Output<'e, W: Write> {
     sink: Sink<W>,
     entries: Vec<WrittenEntry>,
     form: RewriteForm,
@@ -55,9 +55,10 @@ struct Output<W: Write> {
     object_streams: u64,
     stream_bytes: u64,
     buffer: Vec<u8>,
+    encryption_state: Option<&'e crate::encryption::EncryptionState>,
 }
 
-impl<W: Write> Output<W> {
+impl<W: Write> Output<'_, W> {
     fn emit(&mut self, bytes: &[u8]) -> RewriteResult<()> {
         self.sink.write_all(bytes)?;
         Ok(())
@@ -166,6 +167,12 @@ impl<W: Write> Output<W> {
         dict.set("N", open.numbers.len() as i64);
         dict.set("First", head.len() as i64);
         dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let content = if let Some(state) = self.encryption_state {
+            crypto::encrypt_stream_bytes(state, (container, 0), &dict, &content)
+                .map_err(|_| RewriteError::Encrypted)?
+        } else {
+            content
+        };
         self.stream_head(container, 0, &mut dict, content.len() as u64)?;
         self.emit(&content)?;
         self.stream_tail()?;
@@ -213,6 +220,28 @@ impl<W: Write> Output<W> {
         }
         self.buffer = buffer;
         self.stream_bytes += length;
+        Ok(())
+    }
+
+    fn copy_encrypted_from_reader(
+        &mut self, state: &crate::encryption::EncryptionState, id: crate::ObjectId, dict: &Dictionary, length: u64,
+        content: &mut dyn Read,
+    ) -> RewriteResult<()> {
+        let mut buffer = std::mem::take(&mut self.buffer);
+        let result = crypto::copy_encrypted_from_reader(state, id, dict, length, content, &mut buffer, |bytes| {
+            self.emit(bytes)
+        });
+        self.buffer = buffer;
+        let written = match result {
+            Ok(written) => written,
+            Err(crypto::StreamCopyError::LengthMismatch) => {
+                return Err(RewriteError::StreamLengthMismatch { id, declared: length });
+            }
+            Err(crypto::StreamCopyError::Crypto) => return Err(RewriteError::Encrypted),
+            Err(crypto::StreamCopyError::Io(error)) => return Err(error.into()),
+            Err(crypto::StreamCopyError::Emit(error)) => return Err(error),
+        };
+        self.stream_bytes += written;
         Ok(())
     }
 
@@ -339,13 +368,16 @@ pub(super) fn write_plan<W: AppendOutput>(
     if plan.live.count() > MAX_TABLE_OBJECTS {
         form = RewriteForm::Stream;
     }
+    let encryption_state = reader.index.encryption_state.as_ref();
+    let encrypt_entry = crypto::resolve_encrypt_dictionary(reader)?;
+    let encrypt_obj_id = encrypt_entry.as_ref().and_then(|(id, _)| *id);
     let mut output = Output {
         sink: Sink {
             out: BufWriter::with_capacity(COPY_CHUNK_BYTES, out),
             position: 0,
             hash: Sha256::new(),
         },
-        entries: Vec::with_capacity(plan.live.count() as usize),
+        entries: Vec::with_capacity(plan.live.count() as usize + usize::from(encrypt_obj_id.is_some())),
         form,
         open: OpenObjectStream::default(),
         next_number: plan.next_number,
@@ -353,6 +385,7 @@ pub(super) fn write_plan<W: AppendOutput>(
         object_streams: 0,
         stream_bytes: 0,
         buffer: vec![0; COPY_CHUNK_BYTES],
+        encryption_state,
     };
     output.emit(format!("%PDF-{}\n", header_version(reader.version(), form)).as_bytes())?;
     output.emit(b"%\xE2\xE3\xCF\xD3\n")?;
@@ -362,6 +395,9 @@ pub(super) fn write_plan<W: AppendOutput>(
     let numbers: Vec<u32> = plan.live.iter().collect();
     let source = Arc::clone(plan.view.whole_file_source());
     for number in numbers {
+        if encrypt_obj_id.is_some_and(|(enc_num, _)| enc_num == number) {
+            continue;
+        }
         let generation = plan.generation(number);
         let Some(loaded) = plan.load_for_output(number)? else {
             continue;
@@ -382,14 +418,22 @@ pub(super) fn write_plan<W: AppendOutput>(
             }
         }
         match loaded {
-            Loaded::Plain(object) => {
+            Loaded::Plain(mut object) => {
                 if output.can_compress(generation, &object) {
                     output.add_to_object_stream(number, &object)?;
                 } else {
+                    if let Some(state) = encryption_state {
+                        crypto::encrypt_object(state, encrypt_obj_id, (number, generation), &mut object)
+                            .map_err(|_| RewriteError::Encrypted)?;
+                    }
                     output.write_plain(number, generation, &object)?;
                 }
             }
             Loaded::Stream(mut dict, StreamBody::Source { start, length }) => {
+                if let Some(state) = encryption_state {
+                    crypto::encrypt_dictionary(state, (number, generation), &mut dict)
+                        .map_err(|_| RewriteError::Encrypted)?;
+                }
                 output.stream_head(number, generation, &mut dict, length)?;
                 output.copy_from_source(source.as_ref(), start, length)?;
                 output.stream_tail()?;
@@ -399,17 +443,43 @@ pub(super) fn write_plan<W: AppendOutput>(
                     object: Object::Stream(stream),
                     ..
                 }) => {
-                    output.stream_head(number, generation, &mut dict, stream.content.len() as u64)?;
-                    output.emit(&stream.content)?;
-                    output.stream_bytes += stream.content.len() as u64;
+                    let content = if let Some(state) = encryption_state {
+                        let encrypted = crypto::encrypt_stream_bytes(state, (number, generation), &dict, &stream.content)
+                            .map_err(|_| RewriteError::Encrypted)?;
+                        crypto::encrypt_dictionary(state, (number, generation), &mut dict)
+                            .map_err(|_| RewriteError::Encrypted)?;
+                        encrypted
+                    } else {
+                        stream.content
+                    };
+                    output.stream_head(number, generation, &mut dict, content.len() as u64)?;
+                    output.emit(&content)?;
+                    output.stream_bytes += content.len() as u64;
                     output.stream_tail()?;
                 }
                 Some(Change::Stream {
                     length, mut content, ..
                 }) => {
-                    output.stream_head(number, generation, &mut dict, length)?;
-                    output.copy_from_reader((number, generation), length, &mut content)?;
-                    output.stream_tail()?;
+                    if let Some(state) = encryption_state {
+                        let encrypted_len = crypto::encrypted_stream_length(state, &dict, length)
+                            .map_err(|_| RewriteError::Encrypted)?;
+                        let filter_dict = dict.clone();
+                        crypto::encrypt_dictionary(state, (number, generation), &mut dict)
+                            .map_err(|_| RewriteError::Encrypted)?;
+                        output.stream_head(number, generation, &mut dict, encrypted_len)?;
+                        output.copy_encrypted_from_reader(
+                            state,
+                            (number, generation),
+                            &filter_dict,
+                            length,
+                            &mut content,
+                        )?;
+                        output.stream_tail()?;
+                    } else {
+                        output.stream_head(number, generation, &mut dict, length)?;
+                        output.copy_from_reader((number, generation), length, &mut content)?;
+                        output.stream_tail()?;
+                    }
                 }
                 _ => {
                     return Err(RewriteError::InvalidObject {
@@ -422,9 +492,21 @@ pub(super) fn write_plan<W: AppendOutput>(
     }
     output.close_object_stream()?;
 
-    let objects_written = plan.live.count();
-    let objects_compressed = output.compressed;
     let mut trailer = Dictionary::new();
+    let extra_encrypt_object = match encrypt_entry {
+        Some((Some((enc_num, enc_gen)), enc_dict)) => {
+            output.write_plain(enc_num, enc_gen, &Object::Dictionary(enc_dict))?;
+            trailer.set("Encrypt", Object::Reference((enc_num, enc_gen)));
+            !plan.live.get(enc_num)
+        }
+        Some((None, enc_dict)) => {
+            trailer.set("Encrypt", Object::Dictionary(enc_dict));
+            false
+        }
+        None => false,
+    };
+    let objects_written = plan.live.count() + u64::from(extra_encrypt_object);
+    let objects_compressed = output.compressed;
     trailer.set("Root", Object::Reference((plan.root, plan.generation(plan.root))));
     if let Some(info) = plan.info.take() {
         match info {
@@ -474,7 +556,8 @@ pub(super) fn write_plan<W: AppendOutput>(
         .live
         .iter()
         .filter(|number| reader.index.locations.contains_key(number))
-        .count() as u64;
+        .count() as u64
+        + u64::from(extra_encrypt_object && encrypt_obj_id.is_some_and(|(n, _)| reader.index.locations.contains_key(&n)));
     let summary = RewriteSummary {
         previous_len: reader.index.source_len,
         new_len: output.sink.position,
@@ -598,7 +681,8 @@ impl IndexedReader {
         if <[u8; 32]>::from(hash.finalize()) != summary.sha256 {
             return failed("its bytes aren't what was written");
         }
-        let reader = Self::open_shared(written_source, self.options.clone())?;
+        let reader = crypto::open_verified_output(self, written_source)
+            .map_err(|reason| RewriteError::VerificationFailed { reason })?;
         let index = &reader.index;
         if index.recovered {
             return failed("it needed a rescan to open");

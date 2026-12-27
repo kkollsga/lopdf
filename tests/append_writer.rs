@@ -965,13 +965,15 @@ fn a_rebuilt_index_is_refused() {
     ));
 }
 
-/// New objects going into an encrypted file in the clear, where they'd read back as garbage.
+/// An authenticated encrypted file (like this permissions-only fixture) is appendable;
+/// see `tests/encrypted_save.rs` for full encrypted round-trip and refusal tests.
 #[test]
-fn an_encrypted_file_is_refused() {
+fn an_authenticated_encrypted_file_is_appendable() {
     let bytes = std::fs::read("assets/encrypted.pdf").unwrap();
     let reader = IndexedReader::open(BytesSource::from(bytes)).unwrap();
     assert!(reader.is_encrypted());
-    assert!(matches!(reader.check_appendable(), Err(AppendError::Encrypted)));
+    assert!(reader.is_authenticated());
+    assert!(reader.check_appendable().is_ok());
 }
 
 /// Offsets written from byte 0 in a file whose readers count from its header, which lost the new

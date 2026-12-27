@@ -208,6 +208,7 @@ pub use crate::source_cache::{IndexedReaderCacheOptions, IndexedReaderSourceCach
 
 mod append;
 mod cache;
+mod crypto;
 mod errors;
 mod framing;
 mod lex;

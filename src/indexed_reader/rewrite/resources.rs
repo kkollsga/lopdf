@@ -879,6 +879,17 @@ impl Plan<'_> {
                 raw.clear();
                 raw.resize(usize::try_from(length).unwrap_or(0), 0);
                 self.view.source.read_exact_at(start, &mut raw)?;
+                if let Some(state) = self.view.index.encryption_state.as_ref() {
+                    let generation = self.generation(number);
+                    match crypto::decrypt_stream_bytes(state, (number, generation), &dict, &raw) {
+                        Ok(decrypted) => raw = decrypted,
+                        Err(_) => {
+                            pruner.raw = raw;
+                            pruner.names.insert(number, None);
+                            return Ok(None);
+                        }
+                    }
+                }
                 true
             }
             Some(_) => false,
