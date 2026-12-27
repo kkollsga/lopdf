@@ -4,9 +4,9 @@ use std::path::Path;
 use std::vec;
 
 use super::Object::*;
-use super::{Dictionary, Document, Object, Stream, StringFormat};
+use super::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use crate::encryption;
-use crate::{IncrementalDocument, xref::*};
+use crate::{IncrementalDocument, Reader, xref::*};
 
 impl Document {
     /// Save PDF document to specified file path.
@@ -25,8 +25,8 @@ impl Document {
 
     /// Save PDF with custom options
     ///
-    /// Object streams are skipped for an encrypted document, which is written with every
-    /// object serialized individually instead. See [`Document::save_modern`].
+    /// No object streams are made for an encrypted document, whose objects are written
+    /// individually instead. See [`Document::save_modern`].
     ///
     /// # Errors
     ///
@@ -63,11 +63,12 @@ impl Document {
 
     /// Save PDF with modern features (object streams and cross-reference streams)
     ///
-    /// An encrypted document is written without object streams. The objects are already
+    /// An encrypted document is written without new object streams. The objects are already
     /// encrypted by the time they reach the writer and the file encryption key is gone,
     /// so an object stream built here could only be written in the clear, contradicting
-    /// the document's `/Encrypt` dictionary. The requested cross-reference type is still
-    /// used; cross-reference streams are never encrypted.
+    /// the document's `/Encrypt` dictionary. Those of a file that was loaded without its
+    /// password stay as they are. The requested cross-reference type is still used;
+    /// cross-reference streams are never encrypted.
     pub fn save_modern<W: Write>(&mut self, target: &mut W) -> Result<()> {
         let options = crate::SaveOptions {
             use_object_streams: true,
@@ -85,13 +86,26 @@ impl Document {
         matches!(object.type_name(), Ok(name) if name == b"ObjStm" || name == b"XRef" || name == b"Linearized")
     }
 
+    /// Whether the document is still encrypted and has object streams. Their objects are not in
+    /// `objects`, and without the key nobody can take them out.
+    pub(crate) fn has_locked_object_streams(&self) -> bool {
+        self.is_encrypted() && self.objects.values().any(Self::is_object_stream)
+    }
+
+    pub(crate) fn is_object_stream(object: &Object) -> bool {
+        matches!(object.type_name(), Ok(b"ObjStm"))
+    }
+
     fn save_internal<W: Write>(&mut self, target: &mut W, style: Style) -> Result<()> {
-        // A plain save uses the document's existing xref format, including the default stream.
-        if matches!(
-            self.reference_table.cross_reference_type,
+        // A plain save uses the document's existing xref format, including the default stream. Only
+        // a cross-reference stream can list the objects in the locked object streams, which stay.
+        let has_locked_streams = self.has_locked_object_streams();
+        let xref_type = if has_locked_streams {
             XrefType::CrossReferenceStream
-        ) && self.version.as_str() < "1.5"
-        {
+        } else {
+            self.reference_table.cross_reference_type
+        };
+        if matches!(xref_type, XrefType::CrossReferenceStream) && self.version.as_str() < "1.5" {
             self.version = "1.5".to_string();
         }
         let mut target = CountingWrite {
@@ -99,13 +113,19 @@ impl Document {
             bytes_written: 0,
         };
 
-        let mut xref = Xref::new(self.max_id.saturating_add(1), self.reference_table.cross_reference_type);
+        let mut xref = Xref::new(self.max_id.saturating_add(1), xref_type);
         self.write_header(&mut target, style)?;
 
         for (&(id, generation), object) in &self.objects {
-            if !Self::is_regenerated_on_save(object) {
+            if !Self::is_regenerated_on_save(object) || (has_locked_streams && Self::is_object_stream(object)) {
                 Writer::write_indirect_object(&mut target, id, generation, object, &mut xref, style)?;
             }
+        }
+        if has_locked_streams {
+            // Free entries too: a locked object stream can hold an object that an update deleted.
+            let mut entries = self.reference_table.clone();
+            entries.entries.retain(|_, entry| !entry.is_normal());
+            xref.merge(entries);
         }
 
         let xref_start = target.bytes_written;
@@ -169,7 +189,6 @@ impl Document {
         &mut self, target: &mut W, options: crate::SaveOptions, style: Style,
     ) -> Result<()> {
         use crate::ObjectStream;
-        use std::collections::HashMap;
 
         // Ensure PDF version is at least 1.5 (required for object streams)
         if self.version.as_str() < "1.5" {
@@ -191,10 +210,15 @@ impl Document {
         let mut xref = Xref::new(self.max_id.saturating_add(1), self.reference_table.cross_reference_type);
         self.write_header(&mut target, style)?;
 
-        // Organize objects into streams
-        let mut object_streams: Vec<crate::ObjectStream> = Vec::new();
+        // Group the objects that go into object streams, borrowed: a stream is serialized from the
+        // objects where they are, so saving does not hold a second copy of them.
+        // The builder of `SaveOptions` reads 0 as the default; so does a config filled in by hand.
+        let max_objects = match options.object_stream_config.max_objects_per_stream {
+            0 => crate::ObjectStreamConfig::default().max_objects_per_stream,
+            max_objects => max_objects,
+        };
+        let mut object_streams: Vec<Vec<(ObjectId, &Object)>> = Vec::new();
         let mut objects_to_write_directly = Vec::new();
-        let mut object_to_stream_map = HashMap::new();
 
         // Categorize objects
         for (&(id, generation), object) in &self.objects {
@@ -208,27 +232,14 @@ impl Document {
             }
 
             if generation == 0 && ObjectStream::can_be_compressed((id, generation), object, self) {
-                // Object can be compressed
-                // Find or create an object stream for it
-                let stream_index = object_streams.len().saturating_sub(1);
-
-                if object_streams.is_empty()
-                    || object_streams[stream_index].object_count()
-                        >= options.object_stream_config.max_objects_per_stream
-                {
-                    // Create new object stream
-                    let new_stream = ObjectStream::builder()
-                        .max_objects(options.object_stream_config.max_objects_per_stream)
-                        .compression_level(options.object_stream_config.compression_level)
-                        .build();
-                    object_streams.push(new_stream);
+                match object_streams.last_mut() {
+                    Some(members) if members.len() < max_objects => members.push(((id, generation), object)),
+                    _ => {
+                        let mut members = Vec::with_capacity(max_objects.min(1024));
+                        members.push(((id, generation), object));
+                        object_streams.push(members);
+                    }
                 }
-
-                let stream_index = object_streams.len() - 1;
-                object_streams[stream_index]
-                    .add_object((id, generation), object.clone())
-                    .ok();
-                object_to_stream_map.insert((id, generation), stream_index);
             } else {
                 // Object must be written directly
                 objects_to_write_directly.push(((id, generation), object));
@@ -242,15 +253,14 @@ impl Document {
 
         // Write object streams
         let mut last_id = self.max_id;
-        for obj_stream in object_streams.into_iter() {
+        for members in object_streams {
             let stream_id = Self::next_generated_id(&mut last_id)?;
-            let stream_obj = obj_stream
-                .to_styled_stream_object(style)
-                .map_err(std::io::Error::other)?;
+            // The members are in id order, which is the order the stream stores them in.
+            let stream_obj =
+                ObjectStream::styled_stream_of(&members, options.object_stream_config.compression_level, style)
+                    .map_err(std::io::Error::other)?;
 
-            // Record compressed objects in xref. The index must match the order
-            // the stream actually stores its members in.
-            for (index_in_stream, obj_id) in obj_stream.sorted_object_ids().iter().enumerate() {
+            for (index_in_stream, (obj_id, _)) in members.iter().enumerate() {
                 xref.insert(
                     obj_id.0,
                     XrefEntry::Compressed {
@@ -385,16 +395,26 @@ impl IncrementalDocument {
             bytes_written: 0,
         };
 
-        // Write previous document versions.
+        // Write previous document versions. Offsets count from the header, as the reader takes them.
         let prev_document_bytes = self.get_prev_documents_bytes();
         target.inner.write_all(prev_document_bytes)?;
-        target.bytes_written += prev_document_bytes.len();
+        target.bytes_written += prev_document_bytes.len() - Reader::header_offset(prev_document_bytes);
 
         // Write/Append new document version.
+        let prev = self.get_prev_documents();
         let mut xref = Xref::new(
             self.new_document.max_id.saturating_add(1),
-            self.get_prev_documents().reference_table.cross_reference_type,
+            prev.reference_table.cross_reference_type,
         );
+
+        // Without a cross-reference section that `/Prev` could name, as in a file whose table was
+        // rebuilt, this one lists the objects of the file too. Those that the rebuilt table does not
+        // list, because they are in object streams, are written again.
+        let mut unlisted = Vec::new();
+        if prev.xref_start == 0 {
+            xref.merge(prev.reference_table.clone());
+            unlisted.extend(prev.objects.iter().filter(|(id, _)| xref.get(id.0).is_none()));
+        }
 
         if let Some(last_byte) = prev_document_bytes.last()
             && *last_byte != b'\n'
@@ -409,7 +429,7 @@ impl IncrementalDocument {
 
         // Encrypt a clone of each object, leaving the in-memory ones as plaintext so repeated
         // saves do not double-encrypt.
-        for (&(id, generation), object) in &self.new_document.objects {
+        for (&(id, generation), object) in unlisted.into_iter().chain(&self.new_document.objects) {
             // `Self` is an `IncrementalDocument` here; the helper belongs to `Document`.
             if Document::is_regenerated_on_save(object) {
                 continue;
@@ -689,7 +709,7 @@ impl Writer {
             // keeps the string literal.
             StringFormat::Literal => {
                 let octal = |byte: u8| style.ascii && !is_ascii_text(byte);
-                let mut escape_indice = Vec::new();
+                let mut escape = vec![false; text.len()];
                 let mut parentheses = Vec::new();
                 // Pairs nested past what the parsers read, which go out escaped. Left bare, the
                 // string would be written fine and never read again.
@@ -698,31 +718,30 @@ impl Writer {
                     match byte {
                         b'(' if parentheses.len() >= crate::reader::MAX_BRACKET => {
                             too_deep += 1;
-                            escape_indice.push(index);
+                            escape[index] = true;
                         }
                         b'(' => parentheses.push(index),
                         b')' if too_deep > 0 => {
                             too_deep -= 1;
-                            escape_indice.push(index);
+                            escape[index] = true;
                         }
                         b')' => {
-                            if !parentheses.is_empty() {
-                                parentheses.pop();
-                            } else {
-                                escape_indice.push(index);
+                            if parentheses.pop().is_none() {
+                                escape[index] = true;
                             }
                         }
-                        b'\\' | b'\r' => escape_indice.push(index),
+                        b'\\' | b'\r' => escape[index] = true,
                         _ => continue,
                     }
                 }
-                escape_indice.append(&mut parentheses);
-                escape_indice.sort_unstable();
+                for index in parentheses {
+                    escape[index] = true;
+                }
 
                 file.write_all(b"(")?;
-                if !escape_indice.is_empty() || text.iter().any(|&byte| octal(byte)) {
+                if escape.contains(&true) || text.iter().any(|&byte| octal(byte)) {
                     for (index, &byte) in text.iter().enumerate() {
-                        if escape_indice.binary_search(&index).is_ok() {
+                        if escape[index] {
                             file.write_all(b"\\")?;
                             file.write_all(&[if byte == b'\r' { b'r' } else { byte }])?;
                         } else if octal(byte) {

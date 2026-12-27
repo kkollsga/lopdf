@@ -1253,7 +1253,7 @@ fn bounded_object_stream_decodes_every_admitted_filter_and_predictor_form() {
         ),
     ];
 
-    let expected = crate::parser::direct_object(body.as_slice()).unwrap();
+    let expected = crate::parser::direct_object(body.as_slice(), None).unwrap();
     for (name, filter, content) in forms {
         let fixture = object_stream_fixture(
             &format!("/Type /ObjStm /N 1 /First {first} {filter}"),

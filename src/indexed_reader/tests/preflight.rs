@@ -441,7 +441,7 @@ fn scalar_ast_preflight_property_matrix_bounds_parser_capacities() {
 fn scalar_ast_preflight_charges_nested_literal_overlap() {
     let input = b"(prefix (middle (a long nested payload) suffix) tail)";
     let preflight = scalar_ast_preflight(input).unwrap();
-    let object = crate::parser::direct_object(input).unwrap();
+    let object = crate::parser::direct_object(input, None).unwrap();
     assert!(preflight.transient_bytes > 0, "{preflight:?}");
     assert!(usize::try_from(preflight.reserved_bytes(false)).unwrap() >= scalar_object_retained_bytes(&object));
 }

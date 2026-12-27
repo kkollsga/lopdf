@@ -1634,7 +1634,7 @@ fn bad_changes_are_refused() {
         Err(RewriteError::UnknownObject { .. })
     ));
     assert!(matches!(
-        changes.write_object((3, 0), Object::Real(f32::NAN)),
+        changes.write_object((3, 0), Object::Real(f64::NAN)),
         Err(RewriteError::InvalidObject { .. })
     ));
     assert!(matches!(

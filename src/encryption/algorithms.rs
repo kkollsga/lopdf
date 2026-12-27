@@ -5,7 +5,6 @@ use crate::encryption::Permissions;
 use crate::{Dictionary, Document, Error, Object};
 use aes::cipher::{BlockModeDecrypt as _, BlockModeEncrypt as _, KeyInit as _, KeyIvInit as _};
 use md5::{Digest as _, Md5};
-use rand::RngExt as _;
 use sha2::{Sha256, Sha384, Sha512};
 
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
@@ -449,9 +448,12 @@ impl PasswordAlgorithm {
     /// Sanitize the password (revision 6 and later).
     ///
     /// This implements the first step of Algorithm 2.A as described in ISO 32000-2:2020 (PDF 2.0).
+    /// Without the `saslprep` feature the password is used as given, so the caller prepares it.
     pub(crate) fn sanitize_password_r6(&self, password: &str) -> Result<Vec<u8>, DecryptionError> {
         // Normalize the password with SASLprep (RFC 4013) and return its UTF-8 bytes.
-        Ok(stringprep::saslprep(password)?.as_bytes().to_vec())
+        #[cfg(feature = "saslprep")]
+        let password = stringprep::saslprep(password)?;
+        Ok(password.as_bytes().to_vec())
     }
 
     /// Compute a file encryption key in order to encrypt/decrypt a document (revision 6 and
@@ -684,8 +686,7 @@ impl PasswordAlgorithm {
         // Pad the final RC4 output to 32 bytes; that is /U.
         result.resize(32, 0);
 
-        let mut rng = rand::rng();
-        rng.fill(&mut result[16..]);
+        getrandom::fill(&mut result[16..])?;
 
         Ok(result)
     }
@@ -828,15 +829,15 @@ impl PasswordAlgorithm {
         &self, file_encryption_key: &[u8], password: &[u8], user_key: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Vec<u8>), DecryptionError> {
         let mut value = [0u8; 48];
-        rand::rng().fill(&mut value[32..]);
+        getrandom::fill(&mut value[32..])?;
 
-        let validation_salt = &value[32..][..8];
+        let validation_salt = &value[32..40];
         let hashed = self.compute_hash(password, validation_salt, user_key)?;
         value[..32].copy_from_slice(&hashed);
 
         // Compute the 32-byte hash using algorithm 2.B with an input string consisting of the
         // UTF-8 password concatenated with the key salt.
-        let key_salt = &value[40..][..8];
+        let key_salt = &value[40..];
         let key = aes256_key(&self.compute_hash(password, key_salt, user_key)?);
 
         let mut encrypted = file_encryption_key.to_vec();
@@ -865,8 +866,7 @@ impl PasswordAlgorithm {
         bytes[9..][..3].copy_from_slice(b"adb");
 
         // Set bytes 12-15 to 4 bytes of random data, which will be ignored.
-        let mut rng = rand::rng();
-        rng.fill(&mut bytes[12..][..4]);
+        getrandom::fill(&mut bytes[12..16])?;
 
         // Encrypt the 16-byte block using AES-256 in ECB mode with an initialization vector of
         // zero, using the file encryption key as the key.

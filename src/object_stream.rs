@@ -1,4 +1,5 @@
 use crate::parser;
+use crate::reader::ObjectCounter;
 use crate::writer::{Style, Writer};
 use crate::{DecompressError, Document, Error, Object, ObjectId, Result, Stream};
 use std::borrow::Cow;
@@ -86,7 +87,19 @@ impl ObjectStream {
             Some(max) => stream.get_plain_content_with_limit(max)?,
             None => stream.get_plain_content()?,
         };
+        Self::from_decoded(stream, &content, None, true)
+    }
 
+    /// Parse the decoded `content` of `stream`, counting each member, and each object
+    /// inside one, against `budget`.
+    ///
+    /// `may_split` allows rayon's pool to share the work. Pass `false` when other jobs of the
+    /// pool can wait for the result: a worker that waits for its share runs other jobs in the
+    /// meantime, and one of those could then wait for this very worker.
+    #[cfg_attr(not(feature = "rayon"), allow(unused_variables))]
+    pub(crate) fn from_decoded(
+        stream: &Stream, content: &[u8], budget: Option<&ObjectCounter>, may_split: bool,
+    ) -> Result<ObjectStream> {
         if content.is_empty() {
             return Ok(ObjectStream {
                 objects: BTreeMap::new(),
@@ -105,11 +118,23 @@ impl ObjectStream {
 
         let numbers_str = std::str::from_utf8(index_block).map_err(|e| Error::InvalidObjectStream(e.to_string()))?;
         // A comment is white space, and runs to the end of its line.
-        let numbers: Vec<_> = numbers_str
+        let numbers = numbers_str
             .split(['\r', '\n'])
             .flat_map(|line| line.split('%').next().unwrap_or_default().split_whitespace())
-            .map(|number| u32::from_str(number).ok())
-            .collect();
+            .map(|number| u32::from_str(number).ok());
+        // Each pair of numbers names a member. Stop reading them once they name more members
+        // than the budget has room for, before the list itself grows with the input.
+        let numbers: Vec<_> = match budget {
+            Some(counter) => {
+                let room = counter.remaining().saturating_mul(2).saturating_add(1);
+                let numbers: Vec<_> = numbers.take(room.saturating_add(1)).collect();
+                if numbers.len() > room {
+                    return Err(counter.refuse());
+                }
+                numbers
+            }
+            None => numbers.collect(),
+        };
         let len = numbers.len() / 2 * 2; // Ensure only pairs.
 
         let n = stream.dict.get(b"N").and_then(Object::as_i64)?;
@@ -132,18 +157,25 @@ impl ObjectStream {
                 warn!("only whitespace after offset in object stream");
                 return None;
             }
-            let object = parser::direct_object(rest)?;
+            let object = parser::direct_object(rest, budget)?;
 
             Some(((id, 0), object))
         };
         #[cfg(feature = "rayon")]
-        let objects = if len / 2 >= MIN_PARALLEL_OBJECTS || rayon::current_thread_index().is_some() {
+        let objects = if may_split && (len / 2 >= MIN_PARALLEL_OBJECTS || rayon::current_thread_index().is_some()) {
             numbers[..len].par_chunks(2).filter_map(chunks_filter_map).collect()
         } else {
             numbers[..len].chunks(2).filter_map(chunks_filter_map).collect()
         };
         #[cfg(not(feature = "rayon"))]
         let objects = numbers[..len].chunks(2).filter_map(chunks_filter_map).collect();
+
+        // A member that passed the limit failed to parse and was skipped like a malformed one.
+        if let Some(counter) = budget
+            && counter.exceeded()
+        {
+            return Err(counter.limit_error());
+        }
 
         Ok(ObjectStream {
             objects,
@@ -314,7 +346,7 @@ impl ObjectStream {
             .and_then(|leading| start.checked_add(leading))
             .ok_or_else(|| Error::InvalidObjectStream("selected object stream member is empty".to_string()))?;
 
-        parser::direct_object(&decoded[start..]).ok_or_else(|| {
+        parser::direct_object(&decoded[start..], None).ok_or_else(|| {
             Error::InvalidObjectStream("selected object stream member is truncated or invalid".to_string())
         })
     }
@@ -366,11 +398,21 @@ impl ObjectStream {
     /// them in that order. The order comes from [`Self::sorted_object_ids`], so
     /// the body and the cross-reference indices cannot drift apart.
     fn sorted_serializations(&self, style: Style) -> Result<Vec<(ObjectId, Vec<u8>)>> {
-        self.sorted_object_ids()
+        let members: Vec<(ObjectId, &Object)> = self
+            .sorted_object_ids()
             .into_iter()
-            .map(|id| {
+            .map(|id| (id, &self.objects[&id]))
+            .collect();
+        Self::serializations(&members, style)
+    }
+
+    /// `members`, in the order given, each paired with its serialization.
+    fn serializations(members: &[(ObjectId, &Object)], style: Style) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+        members
+            .iter()
+            .map(|&(id, object)| {
                 let mut bytes = Vec::new();
-                Writer::write_styled_object(&mut bytes, &self.objects[&id], style)?;
+                Writer::write_styled_object(&mut bytes, object, style)?;
                 Ok((id, bytes))
             })
             .collect()
@@ -416,8 +458,11 @@ impl ObjectStream {
         if self.objects.is_empty() {
             return Ok((Vec::new(), 0));
         }
+        Self::body_of(self.sorted_serializations(style)?)
+    }
 
-        let members = self.sorted_serializations(style)?;
+    /// The body and `/First` offset of an object stream holding `members` in this order.
+    fn body_of(members: Vec<(ObjectId, Vec<u8>)>) -> Result<(Vec<u8>, usize)> {
         let table = Self::offset_table(&members);
         let first_offset = table.len();
 
@@ -442,18 +487,34 @@ impl ObjectStream {
     /// writes them.
     pub(crate) fn to_styled_stream_object(&self, style: Style) -> Result<Stream> {
         let (content, first_offset) = self.build_body(style)?;
+        Self::stream_of(content, first_offset, self.objects.len(), self.compression_level)
+    }
 
+    /// The object stream holding `members` (in this order, which must be the id order) as
+    /// [`Self::to_styled_stream_object`] builds it, serialized from the objects where they are
+    /// instead of from copies held by an [`ObjectStream`].
+    pub(crate) fn styled_stream_of(
+        members: &[(ObjectId, &Object)], compression_level: u32, style: Style,
+    ) -> Result<Stream> {
+        if members.is_empty() {
+            return Self::stream_of(Vec::new(), 0, 0, compression_level);
+        }
+        let (content, first_offset) = Self::body_of(Self::serializations(members, style)?)?;
+        Self::stream_of(content, first_offset, members.len(), compression_level)
+    }
+
+    fn stream_of(content: Vec<u8>, first_offset: usize, count: usize, compression_level: u32) -> Result<Stream> {
         let dict = dictionary! {
             "Type" => "ObjStm",
-            "N" => self.objects.len() as i64,
+            "N" => count as i64,
             "First" => first_offset as i64,
         };
 
         let mut stream = Stream::new(dict, content);
 
         // Apply compression - object streams should always be compressed
-        if self.compression_level > 0 {
-            let compressed = crate::object::zlib_compress(&stream.content, self.compression_level)?;
+        if compression_level > 0 {
+            let compressed = crate::object::zlib_compress(&stream.content, compression_level)?;
             stream.dict.set("Filter", "FlateDecode");
             stream.set_content(compressed);
         }
@@ -686,7 +747,7 @@ impl SelectedObjectStream {
 
     pub(crate) fn parse_member(&self, expected_id: ObjectId, member_index: u32) -> Result<Object> {
         let member = self.member_slice(expected_id, member_index)?;
-        parser::direct_object(member).ok_or_else(|| {
+        parser::direct_object(member, None).ok_or_else(|| {
             Error::InvalidObjectStream("selected object stream member is truncated or invalid".to_string())
         })
     }

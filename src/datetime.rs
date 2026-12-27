@@ -3,7 +3,7 @@ use super::Object;
 #[cfg(feature = "chrono")]
 mod chrono_impl {
     use crate::Object;
-    use crate::datetime::{date_literal, date_with_offset};
+    use crate::datetime::{PdfOffset, date_literal, date_with_offset, normalize_datetime};
     use chrono::prelude::*;
 
     impl From<DateTime<FixedOffset>> for Object {
@@ -26,20 +26,14 @@ mod chrono_impl {
         type Error = chrono::format::ParseError;
 
         fn try_from(value: super::DateTime) -> Result<DateTime<FixedOffset>, Self::Error> {
-            let from_date = |date: NaiveDate| {
-                FixedOffset::east_opt(0)
-                    .unwrap()
-                    .from_utc_datetime(&date.and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap()))
+            let Some((datetime, offset)) = normalize_datetime(&value.0) else {
+                return DateTime::parse_from_str(&value.0, "%Y%m%d%H%M%S%#z");
             };
-
-            // A date without the UT offset is GMT, like a date without a time of day.
-            let from_utc = |date: NaiveDateTime| FixedOffset::east_opt(0).unwrap().from_utc_datetime(&date);
-
-            DateTime::parse_from_str(&value.0, "%Y%m%d%H%M%S%#z")
-                .or_else(|_| DateTime::parse_from_str(&value.0, "%Y%m%d%H%M%#z"))
-                .or_else(|_| NaiveDateTime::parse_from_str(&value.0, "%Y%m%d%H%M%S").map(from_utc))
-                .or_else(|_| NaiveDateTime::parse_from_str(&value.0, "%Y%m%d%H%M").map(from_utc))
-                .or_else(|_| NaiveDate::parse_from_str(&value.0, "%Y%m%d").map(from_date))
+            match offset {
+                PdfOffset::Missing | PdfOffset::Utc => NaiveDateTime::parse_from_str(&datetime, "%Y%m%d%H%M%S")
+                    .map(|date| FixedOffset::east_opt(0).unwrap().from_utc_datetime(&date)),
+                PdfOffset::Fixed(offset) => DateTime::parse_from_str(&format!("{datetime}{offset}"), "%Y%m%d%H%M%S%#z"),
+            }
         }
     }
 }
@@ -73,11 +67,11 @@ mod chrono_clock_impl {
 #[cfg(feature = "jiff")]
 mod jiff_impl {
     use crate::Object;
-    use crate::datetime::{date_literal, date_with_offset};
-    use jiff::{Timestamp, Zoned};
+    use crate::datetime::{PdfOffset, date_literal, date_with_offset, normalize_datetime};
+    use jiff::{Timestamp, ZonedDateTime};
 
-    impl From<Zoned> for Object {
-        fn from(date: Zoned) -> Self {
+    impl From<ZonedDateTime> for Object {
+        fn from(date: ZonedDateTime) -> Self {
             date_with_offset(date.strftime("D:%Y%m%d%H%M%S%:z'").to_string())
         }
     }
@@ -88,30 +82,27 @@ mod jiff_impl {
         }
     }
 
-    impl TryFrom<super::DateTime> for Zoned {
+    impl TryFrom<super::DateTime> for ZonedDateTime {
         type Error = jiff::Error;
 
         fn try_from(value: super::DateTime) -> Result<Self, Self::Error> {
-            use jiff::civil::{Date, DateTime};
+            use jiff::civil::DateTime;
 
-            // Date formats from PDF 32000-1:2008 §7.9.4. Per the spec, a plus/minus O field
-            // means local time is later/earlier than UT, a `Z` means equal to UT, and a missing
-            // offset means GMT. Formats are tried in order, each more lenient than the last,
-            // and a `Zoned` is always returned to preserve the timezone.
-            Zoned::strptime("%Y%m%d%H%M%S%#z", &value.0)
-                .or_else(|_| DateTime::strptime("%Y%m%d%H%M%SZ", &value.0).and_then(|dt| dt.in_tz("UTC")))
-                .or_else(|_| Zoned::strptime("%Y%m%d%H%M%#z", &value.0))
-                .or_else(|_| DateTime::strptime("%Y%m%d%H%MZ", &value.0).and_then(|dt| dt.in_tz("UTC")))
-                .or_else(|_| DateTime::strptime("%Y%m%d%H%M%S", &value.0).and_then(|dt| dt.in_tz("GMT")))
-                .or_else(|_| DateTime::strptime("%Y%m%d%H%M", &value.0).and_then(|dt| dt.in_tz("GMT")))
-                .or_else(|_| Date::strptime("%Y%m%d", &value.0).and_then(|dt| dt.at(0, 0, 0, 0).in_tz("GMT")))
+            let Some((datetime, offset)) = normalize_datetime(&value.0) else {
+                return ZonedDateTime::strptime("%Y%m%d%H%M%S%#z", &value.0);
+            };
+            match offset {
+                PdfOffset::Missing => DateTime::strptime("%Y%m%d%H%M%S", &datetime).and_then(|dt| dt.in_tz("GMT")),
+                PdfOffset::Utc => DateTime::strptime("%Y%m%d%H%M%S", &datetime).and_then(|dt| dt.in_tz("UTC")),
+                PdfOffset::Fixed(offset) => ZonedDateTime::strptime("%Y%m%d%H%M%S%#z", format!("{datetime}{offset}")),
+            }
         }
     }
 }
 
 #[cfg(feature = "time")]
 mod time_impl {
-    use super::date_literal;
+    use super::{PdfOffset, date_literal, normalize_datetime};
     use crate::Object;
     use time::{OffsetDateTime, PrimitiveDateTime};
 
@@ -153,35 +144,84 @@ mod time_impl {
         type Error = time::Error;
 
         fn try_from(value: super::DateTime) -> Result<OffsetDateTime, Self::Error> {
+            use time::PrimitiveDateTime;
             use time::format_description::parse_borrowed;
-            use time::{Date, PrimitiveDateTime};
 
-            // A `Z` means the time is UT (PDF 32000-1 §7.9.4).
-            let text = match value.0.strip_suffix('Z') {
-                Some(text) => format!("{text}+0000"),
-                None => value.0,
+            let Some((datetime, offset)) = normalize_datetime(&value.0) else {
+                let format = parse_borrowed::<3>(
+                    "[year][month][day][hour][minute][second][offset_hour sign:mandatory][offset_minute]",
+                )?;
+                return Ok(OffsetDateTime::parse(&value.0, &format)?);
             };
-            let parse = |format: &str| -> Result<OffsetDateTime, Self::Error> {
-                Ok(OffsetDateTime::parse(&text, &parse_borrowed::<3>(format)?)?)
-            };
-
-            // A date without the UT offset is GMT, like a date without a time of day.
-            let parse_utc = |format: &str| -> Result<OffsetDateTime, Self::Error> {
-                Ok(PrimitiveDateTime::parse(&text, &parse_borrowed::<3>(format)?)?.assume_utc())
-            };
-
-            // Like the chrono and jiff conversions, also accept a date without seconds, without
-            // the UT offset or without a time of day.
-            parse("[year][month][day][hour][minute][second][offset_hour sign:mandatory][offset_minute]")
-                .or_else(|_| parse("[year][month][day][hour][minute][offset_hour sign:mandatory][offset_minute]"))
-                .or_else(|_| parse_utc("[year][month][day][hour][minute][second]"))
-                .or_else(|_| parse_utc("[year][month][day][hour][minute]"))
-                .or_else(|_| {
-                    let date = Date::parse(&text, &parse_borrowed::<3>("[year][month][day]")?)?;
-                    Ok(date.midnight().assume_utc())
-                })
+            match offset {
+                PdfOffset::Missing | PdfOffset::Utc => {
+                    let format = parse_borrowed::<3>("[year][month][day][hour][minute][second]")?;
+                    Ok(PrimitiveDateTime::parse(&datetime, &format)?.assume_utc())
+                }
+                PdfOffset::Fixed(offset) => {
+                    let format = parse_borrowed::<3>(
+                        "[year][month][day][hour][minute][second][offset_hour sign:mandatory][offset_minute]",
+                    )?;
+                    Ok(OffsetDateTime::parse(&format!("{datetime}{offset}"), &format)?)
+                }
+            }
         }
     }
+}
+
+#[cfg(any(feature = "chrono", feature = "jiff", feature = "time"))]
+enum PdfOffset {
+    Missing,
+    Utc,
+    Fixed(String),
+}
+
+/// Normalize a stripped PDF date string to `YYYYMMDDHHMMSS` plus its UT offset
+/// (ISO 32000-1, 7.9.4). Missing date/time fields default to month/day 01 and
+/// hour/minute/second 00; `Z00'` and `Z00'00'` map to UT; hour-only offsets
+/// default their minutes to 00.
+#[cfg(any(feature = "chrono", feature = "jiff", feature = "time"))]
+fn normalize_datetime(raw: &str) -> Option<(String, PdfOffset)> {
+    let (date_part, offset_part) = match raw.find(['+', '-', 'Z']) {
+        Some(idx) => (&raw[..idx], &raw[idx..]),
+        None => (raw, ""),
+    };
+
+    if !date_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    let suffix = match date_part.len() {
+        4 => "0101000000",
+        6 => "01000000",
+        8 => "000000",
+        10 => "0000",
+        12 => "00",
+        14 => "",
+        _ => return None,
+    };
+
+    let offset = match offset_part {
+        "" => PdfOffset::Missing,
+        "Z" | "Z00" | "Z0000" => PdfOffset::Utc,
+        _ => {
+            // Numeric offsets require a full date so `YYYY-MM` is not read as an ISO prefix.
+            if date_part.len() < 8 {
+                return None;
+            }
+            let (sign, digits) = offset_part.split_at(1);
+            if !matches!(sign, "+" | "-") || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            match digits.len() {
+                2 => PdfOffset::Fixed(format!("{sign}{digits}00")),
+                4 => PdfOffset::Fixed(offset_part.to_string()),
+                _ => return None,
+            }
+        }
+    };
+
+    Some((format!("{date_part}{suffix}"), offset))
 }
 
 /// A PDF date carrying a fixed UTC offset: `D:YYYYMMDDHHMMSS+HH'mm'`
@@ -310,22 +350,22 @@ fn parse_datetime_utc() {
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_zoned() {
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
 
-    let time = Zoned::now().with().subsec_nanosecond(0).build().unwrap();
+    let time = ZonedDateTime::now().with().subsec_nanosecond(0).build().unwrap();
     let text: Object = time.clone().into();
-    let time2: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let time2: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     assert_eq!(time2, Some(time));
 }
 
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_timestamp() {
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
 
-    let time = Zoned::now().with().subsec_nanosecond(0).build().unwrap();
+    let time = ZonedDateTime::now().with().subsec_nanosecond(0).build().unwrap();
     let text: Object = time.timestamp().into();
-    let time2: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let time2: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     assert_eq!(time2, Some(time));
 }
 
@@ -353,21 +393,21 @@ fn parse_datetime_time_missing_chrono() {
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_datetime_seconds_missing_jiff() {
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
 
     // this is the example from the PDF reference, version 1.7, chapter 3.8.3
     let text = Object::string_literal("D:199812231952-08'00'");
-    let dt: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let dt: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     assert!(dt.is_some());
 }
 
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_datetime_time_missing_jiff() {
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
 
     let text = Object::string_literal("D:20040229");
-    let dt: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let dt: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     assert!(dt.is_some());
 }
 
@@ -463,15 +503,15 @@ fn parse_datetime_offset_missing_chrono() {
 #[cfg(feature = "jiff")]
 #[test]
 fn parse_datetime_offset_missing_jiff() {
-    use jiff::{Timestamp, Zoned};
+    use jiff::{Timestamp, ZonedDateTime};
 
     let text = Object::string_literal("D:20240115123045");
-    let dt: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let dt: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     let expected: Timestamp = "2024-01-15T12:30:45Z".parse().unwrap();
     assert_eq!(dt.map(|dt| dt.timestamp()), Some(expected));
 
     let text = Object::string_literal("D:202401151230");
-    let dt: Option<Zoned> = text.as_datetime().and_then(|dt| dt.try_into().ok());
+    let dt: Option<ZonedDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     let expected: Timestamp = "2024-01-15T12:30:00Z".parse().unwrap();
     assert_eq!(dt.map(|dt| dt.timestamp()), Some(expected));
 }
@@ -492,4 +532,169 @@ fn parse_datetime_offset_missing_time() {
     let dt: Option<OffsetDateTime> = text.as_datetime().and_then(|dt| dt.try_into().ok());
     let expected = date.with_time(Time::from_hms(12, 30, 0).unwrap()).assume_utc();
     assert_eq!(dt, Some(expected));
+}
+
+#[cfg(all(test, any(feature = "chrono", feature = "jiff", feature = "time")))]
+const INVALID_DATETIME_VARIANTS: &[&str] = &[
+    "D:20240115123045Z05'00'",
+    "2024-05",
+    "D:20240115123045+020",
+    "D:2024-05",
+    "D:2024+02'",
+];
+
+#[cfg(feature = "chrono")]
+#[test]
+fn parse_datetime_iso_variants_chrono() {
+    use chrono::prelude::*;
+
+    let cases: &[(&str, DateTime<FixedOffset>)] = &[
+        (
+            "D:20240115123045Z00'00'",
+            Utc.with_ymd_and_hms(2024, 1, 15, 12, 30, 45).unwrap().fixed_offset(),
+        ),
+        (
+            "D:20240115123045Z00'",
+            Utc.with_ymd_and_hms(2024, 1, 15, 12, 30, 45).unwrap().fixed_offset(),
+        ),
+        (
+            "D:20240115123045+02'",
+            FixedOffset::east_opt(2 * 3600)
+                .unwrap()
+                .with_ymd_and_hms(2024, 1, 15, 12, 30, 45)
+                .unwrap(),
+        ),
+        (
+            "D:20240115123045-05",
+            FixedOffset::west_opt(5 * 3600)
+                .unwrap()
+                .with_ymd_and_hms(2024, 1, 15, 12, 30, 45)
+                .unwrap(),
+        ),
+        (
+            "D:2024",
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap().fixed_offset(),
+        ),
+        (
+            "D:202405",
+            Utc.with_ymd_and_hms(2024, 5, 1, 0, 0, 0).unwrap().fixed_offset(),
+        ),
+        (
+            "D:2024051512",
+            Utc.with_ymd_and_hms(2024, 5, 15, 12, 0, 0).unwrap().fixed_offset(),
+        ),
+        (
+            "D:2024051512+02'00'",
+            FixedOffset::east_opt(2 * 3600)
+                .unwrap()
+                .with_ymd_and_hms(2024, 5, 15, 12, 0, 0)
+                .unwrap(),
+        ),
+        (
+            "D:20240101Z",
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap().fixed_offset(),
+        ),
+        (
+            "D:20240101+02'00'",
+            FixedOffset::east_opt(2 * 3600)
+                .unwrap()
+                .with_ymd_and_hms(2024, 1, 1, 0, 0, 0)
+                .unwrap(),
+        ),
+    ];
+    for &(raw, expected) in cases {
+        let dt: Option<DateTime<FixedOffset>> = Object::string_literal(raw)
+            .as_datetime()
+            .and_then(|dt| dt.try_into().ok());
+        assert_eq!(dt, Some(expected), "{raw}");
+    }
+
+    for &invalid in INVALID_DATETIME_VARIANTS {
+        let dt: Result<DateTime<FixedOffset>, _> = Object::string_literal(invalid).as_datetime().unwrap().try_into();
+        assert!(dt.is_err(), "{invalid}");
+    }
+}
+
+#[cfg(feature = "jiff")]
+#[test]
+fn parse_datetime_iso_variants_jiff() {
+    use jiff::{Timestamp, ZonedDateTime};
+
+    let cases: &[(&str, &str)] = &[
+        ("D:20240115123045Z00'00'", "2024-01-15T12:30:45Z"),
+        ("D:20240115123045Z00'", "2024-01-15T12:30:45Z"),
+        ("D:20240115123045+02'", "2024-01-15T10:30:45Z"),
+        ("D:20240115123045-05", "2024-01-15T17:30:45Z"),
+        ("D:2024", "2024-01-01T00:00:00Z"),
+        ("D:202405", "2024-05-01T00:00:00Z"),
+        ("D:2024051512", "2024-05-15T12:00:00Z"),
+        ("D:2024051512+02'00'", "2024-05-15T10:00:00Z"),
+        ("D:20240101Z", "2024-01-01T00:00:00Z"),
+        ("D:20240101+02'00'", "2023-12-31T22:00:00Z"),
+    ];
+    for &(raw, expected_ts) in cases {
+        let dt: ZonedDateTime = Object::string_literal(raw).as_datetime().unwrap().try_into().unwrap();
+        let expected: Timestamp = expected_ts.parse().unwrap();
+        assert_eq!(dt.timestamp(), expected, "{raw}");
+    }
+
+    for &invalid in INVALID_DATETIME_VARIANTS {
+        let dt: Result<ZonedDateTime, _> = Object::string_literal(invalid).as_datetime().unwrap().try_into();
+        assert!(dt.is_err(), "{invalid}");
+    }
+}
+
+#[cfg(feature = "time")]
+#[test]
+fn parse_datetime_iso_variants_time() {
+    use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
+
+    let d0 = Date::from_calendar_date(2024, Month::January, 1).unwrap();
+    let d1 = Date::from_calendar_date(2024, Month::January, 15).unwrap();
+    let t1 = Time::from_hms(12, 30, 45).unwrap();
+    let d2 = Date::from_calendar_date(2024, Month::May, 15).unwrap();
+
+    let cases: &[(&str, OffsetDateTime)] = &[
+        ("D:20240115123045Z00'00'", d1.with_time(t1).assume_utc()),
+        ("D:20240115123045Z00'", d1.with_time(t1).assume_utc()),
+        (
+            "D:20240115123045+02'",
+            d1.with_time(t1).assume_offset(UtcOffset::from_hms(2, 0, 0).unwrap()),
+        ),
+        (
+            "D:20240115123045-05",
+            d1.with_time(t1).assume_offset(UtcOffset::from_hms(-5, 0, 0).unwrap()),
+        ),
+        ("D:2024", d0.midnight().assume_utc()),
+        (
+            "D:202405",
+            Date::from_calendar_date(2024, Month::May, 1)
+                .unwrap()
+                .midnight()
+                .assume_utc(),
+        ),
+        (
+            "D:2024051512",
+            d2.with_time(Time::from_hms(12, 0, 0).unwrap()).assume_utc(),
+        ),
+        (
+            "D:2024051512+02'00'",
+            d2.with_time(Time::from_hms(12, 0, 0).unwrap())
+                .assume_offset(UtcOffset::from_hms(2, 0, 0).unwrap()),
+        ),
+        ("D:20240101Z", d0.midnight().assume_utc()),
+        (
+            "D:20240101+02'00'",
+            d0.midnight().assume_offset(UtcOffset::from_hms(2, 0, 0).unwrap()),
+        ),
+    ];
+    for &(raw, expected) in cases {
+        let dt: OffsetDateTime = Object::string_literal(raw).as_datetime().unwrap().try_into().unwrap();
+        assert_eq!(dt, expected, "{raw}");
+    }
+
+    for &invalid in INVALID_DATETIME_VARIANTS {
+        let dt: Result<OffsetDateTime, _> = Object::string_literal(invalid).as_datetime().unwrap().try_into();
+        assert!(dt.is_err(), "{invalid}");
+    }
 }

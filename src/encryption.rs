@@ -14,6 +14,7 @@ use thiserror::Error;
 pub use algorithms::PasswordAlgorithm;
 
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum DecryptionError {
     #[error("the /Encrypt dictionary is missing")]
     MissingEncryptDictionary,
@@ -58,10 +59,13 @@ pub enum DecryptionError {
     #[error("the encryption revision is not implemented in lopdf")]
     UnsupportedRevision,
 
+    #[cfg(feature = "saslprep")]
     #[error(transparent)]
     StringPrep(#[from] stringprep::Error),
     #[error("invalid padding encountered when decrypting, key might be incorrect")]
     Padding,
+    #[error("the OS random number generator failed")]
+    RandomNumberGeneration(#[from] getrandom::Error),
 }
 
 bitflags! {
@@ -956,26 +960,22 @@ fn transform_object(
         return Ok(());
     }
 
-    // A stream's DecodeParms /Crypt /Name may override the document's default crypt filter;
-    // Identity is used when absent.
-    let override_crypt_filter = obj
-        .as_stream()
-        .ok()
-        .filter(|stream| {
-            stream
-                .filters()
-                .map(|filters| filters.contains(&&b"Crypt"[..]))
-                .unwrap_or(false)
-        })
-        .and_then(|stream| stream.dict.get(b"DecodeParms").ok())
-        .and_then(|object| object.as_dict().ok())
-        .map(|dict| {
-            dict.get(b"Name")
-                .and_then(|object| object.as_name())
-                .ok()
-                .and_then(|name| state.crypt_filters.get(name).cloned())
-                .unwrap_or(Arc::new(IdentityCryptFilter))
-        });
+    // A stream's `/Crypt` filter overrides the document's default stream filter
+    // (ISO 32000-1, 7.4.10, Table 11). Without a `/Name` parameter, it defaults to Identity.
+    let override_crypt_filter = obj.as_stream().ok().and_then(|stream| {
+        let crypt_index = stream.filters().ok()?.iter().position(|&filter| filter == b"Crypt")?;
+        let params = match stream.dict.get(b"DecodeParms").ok() {
+            Some(Object::Array(params)) => params.get(crypt_index).and_then(|param| param.as_dict().ok()),
+            Some(Object::Dictionary(dict)) => Some(dict),
+            _ => None,
+        };
+        let filter = params
+            .and_then(|dict| dict.get(b"Name").ok())
+            .and_then(|object| object.as_name().ok())
+            .and_then(|name| state.crypt_filters.get(name).cloned())
+            .unwrap_or_else(|| Arc::new(IdentityCryptFilter));
+        Some(filter)
+    });
 
     match obj {
         Object::Array(objects) => transform_all(state, obj_id, objects.iter_mut(), direction),

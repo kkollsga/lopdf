@@ -13,8 +13,8 @@ license = "MIT"
 name = "lopdf"
 readme = "README.md"
 repository = "https://github.com/J-F-Liu/lopdf.git"
-version = "0.47.0"
-rust-version = "1.88"
+version = "0.48.0"
+rust-version = "1.89"
 exclude = ["/benches", "/assets", "/.chglog", "/.vscode", "/.github", "/fuzz"]
 
 [dependencies]
@@ -31,17 +31,16 @@ flate2 = "1.1"
 image = { version = "0.25", optional = true }
 indexmap = "2.14"
 itoa = "1.0"
-jiff = { version = "0.2", optional = true }
+jiff = { version = "1", optional = true }
 getrandom = "0.4"
 log = "0.4"
 md-5 = "0.11"
 nom = "8.0"
-rand = { version = "0.10" }
 rangemap = "1.7"
 rayon = { version = "1.12", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 sha2 = "0.11"
-stringprep = "0.1.5"
+stringprep = { version = "0.1.5", optional = true }
 thiserror = "2.0"
 time = { version = "0.3", features = [
     "formatting",
@@ -55,6 +54,7 @@ skrifa = { version = "0.44.0", optional = true }
 clap = { version = "4.6", features = ["derive"] }
 env_logger = "0.11"
 flate2 = "1.1"
+rand = "0.10"
 serde_json = "1.0"
 shellexpand = "3.1"
 tempfile = "3.27"
@@ -69,10 +69,13 @@ async = ["tokio/rt-multi-thread", "tokio/macros"]
 chrono = ["dep:chrono"]
 # The system-local conversions, and the iana-time-zone subtree they need.
 chrono-clock = ["chrono", "chrono/clock"]
-default = ["chrono-clock", "rayon"]
+default = ["chrono-clock", "rayon", "saslprep"]
 embed_image = ["image"]
 font_embedding = ["dep:skrifa"]
 jiff = ["dep:jiff"]
+# SASLprep for the passwords of AES-256 encryption (revisions 5 and 6), and the Unicode tables it
+# needs. Without it such passwords are used as given.
+saslprep = ["dep:stringprep"]
 wasm_js = ["getrandom/wasm_js"]
 serde = ["dep:serde"]
 time = ["dep:time"]

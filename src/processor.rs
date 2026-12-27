@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::{Dictionary, Document, Object, ObjectId};
+use crate::{Dictionary, Document, Error, Object, ObjectId};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Write;
@@ -31,7 +31,12 @@ impl Document {
     }
 
     /// Decompress PDF stream objects.
+    ///
+    /// An encrypted document stays as it is, because its streams have to be decrypted first.
     pub fn decompress(&mut self) {
+        if self.is_encrypted() {
+            return;
+        }
         for object in self.objects.values_mut() {
             if let Object::Stream(stream) = object {
                 let _ = stream.decompress();
@@ -65,7 +70,13 @@ impl Document {
     }
 
     /// Prune all unused objects.
+    ///
+    /// Nothing is pruned from a document whose object streams are still encrypted, because they
+    /// can hold the only references to an object.
     pub fn prune_objects(&mut self) -> Vec<ObjectId> {
+        if self.has_locked_object_streams() {
+            return Vec::new();
+        }
         let refs = self.traverse_objects_inner(|_| {});
         let ids: Vec<ObjectId> = self
             .objects
@@ -94,7 +105,7 @@ impl Document {
     /// removes the first reference to its object, so the first references to an object are
     /// removed as many times as `ids` names it; in a dictionary, the entries that reference the
     /// objects are removed in the order and with the swaps that the calls would make.
-    fn delete_objects_in_turn(&mut self, ids: &[ObjectId]) -> Vec<Option<Object>> {
+    pub(crate) fn delete_objects_in_turn(&mut self, ids: &[ObjectId]) -> Vec<Option<Object>> {
         // For each object: the position of its first deletion, and how many times `ids` names it.
         let mut targets: HashMap<ObjectId, (usize, usize)> = HashMap::with_capacity(ids.len());
         for (turn, id) in ids.iter().enumerate() {
@@ -131,7 +142,8 @@ impl Document {
         ids
     }
 
-    /// Renumber objects, normally called after delete_unused_objects.
+    /// Renumber objects, normally called after delete_unused_objects. A reference to a missing
+    /// object becomes null.
     pub fn renumber_objects(&mut self) {
         self.renumber_objects_with(1)
     }
@@ -177,9 +189,28 @@ impl Document {
 
     /// Renumber objects with a custom starting id, this is very useful in case of multiple
     /// document object insertions in a single main document
+    ///
+    /// # Panics
+    ///
+    /// Panics if the objects need IDs past `u32::MAX`, as [`Document::new_object_id`] does.
+    /// Use [`Self::try_renumber_objects_with`] for a non-panicking result.
     pub fn renumber_objects_with(&mut self, starting_id: u32) {
+        self.try_renumber_objects_with(starting_id)
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// Like [`Self::renumber_objects_with`], but returns [`Error::ObjectIdOverflow`]
+    /// without changing the document if an ID would exceed `u32::MAX`.
+    pub fn try_renumber_objects_with(&mut self, starting_id: u32) -> crate::Result<()> {
+        let max_id = match self.objects.len() {
+            0 => starting_id.saturating_sub(1),
+            count => u32::try_from(count - 1)
+                .ok()
+                .and_then(|offset| starting_id.checked_add(offset))
+                .ok_or(Error::ObjectIdOverflow)?,
+        };
+
         let mut replace = BTreeMap::new();
-        let mut new_id = starting_id;
         let mut i = 0;
 
         // Check if we need to order the pages first, as this means the first page doesn't have a lower ID.
@@ -239,12 +270,10 @@ impl Document {
         let mut ids = self.objects.keys().cloned().collect::<Vec<ObjectId>>();
         ids.sort_unstable();
 
-        for id in ids {
+        for (&id, new_id) in ids.iter().zip(starting_id..=max_id) {
             if id.0 != new_id {
                 replace.insert(id, (new_id, id.1));
             }
-
-            new_id += 1;
         }
 
         let mut objects = BTreeMap::new();
@@ -263,16 +292,21 @@ impl Document {
         }
 
         let action = |object: &mut Object| {
-            if let Object::Reference(id) = object
-                && let Some(new_id) = replace.get(id)
-            {
-                *id = *new_id;
+            if let Object::Reference(id) = object {
+                if let Some(new_id) = replace.get(id) {
+                    *id = *new_id;
+                } else if ids.binary_search(id).is_err() {
+                    // A reference to a missing object means null (ISO 32000-1, 7.3.10). Its
+                    // number can belong to another object after renumbering.
+                    *object = Object::Null;
+                }
             }
         };
 
         self.traverse_objects(action);
 
-        self.max_id = new_id - 1;
+        self.max_id = max_id;
+        Ok(())
     }
 
     pub fn change_content_stream(&mut self, stream_id: ObjectId, content: Vec<u8>) {

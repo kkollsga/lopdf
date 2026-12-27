@@ -1,4 +1,5 @@
 use log::{error, warn};
+use std::cell::RefCell;
 use std::cmp;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::TryInto;
@@ -6,8 +7,10 @@ use std::convert::TryInto;
 use std::fs::File;
 #[cfg(not(feature = "async"))]
 use std::io::Read;
+use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -27,7 +30,7 @@ use crate::object_stream::ObjectStream;
 use crate::parser;
 use crate::reader_extensions::merge_object_stream_batches;
 use crate::xref::{Xref, XrefEntry, XrefRecovery, XrefType, decode_xref_stream_with_limit};
-use crate::{Dictionary, Document, Error, IncrementalDocument, Object, ObjectId, Result};
+use crate::{Dictionary, Document, Error, IncrementalDocument, Object, ObjectId, Result, Stream};
 
 /// Open `path` and report its size, so the caller can pre-size the buffer it
 /// reads the file into.
@@ -345,14 +348,18 @@ pub struct Reader<'a> {
     pub buffer: &'a [u8],
     pub document: Document,
     pub encryption_state: Option<EncryptionState>,
-    pub raw_objects: BTreeMap<ObjectId, Vec<u8>>, // Store raw bytes for encrypted objects
-    pub password: Option<String>,                 // Password for encrypted PDFs
-    pub strict: bool,                             // Reject non-conforming PDFs when true
+    /// Never populated (kept for compatibility); objects are parsed in place from `buffer`.
+    pub raw_objects: BTreeMap<ObjectId, Vec<u8>>,
+    pub password: Option<String>, // Password for encrypted PDFs
+    pub strict: bool,             // Reject non-conforming PDFs when true
     /// Maximum decompressed size, in bytes, allowed for any single stream
     /// (object streams and cross-reference streams) decoded during loading.
     /// Defaults to [`crate::DEFAULT_MAX_DECOMPRESSED_SIZE`]; `None` applies no
     /// limit. See [`crate::LoadOptions`].
     pub max_decompressed_size: Option<usize>,
+    decompression_budget: Option<DecompressionBudget>,
+    /// Object count shared with any reconstruction reader spawned during loading.
+    object_counter: Option<Arc<ObjectCounter>>,
     /// Rebuild the cross-reference table by scanning before reading it as written. See
     /// [`LoadOptions::force_reconstruct`].
     pub force_reconstruct: bool,
@@ -361,20 +368,199 @@ pub struct Reader<'a> {
     /// object-boundary lookups can binary-search the successor offset instead
     /// of scanning all xref entries on each call.
     normal_offsets: Vec<usize>,
+    /// Byte range of each encrypted object in `buffer`, from its header to the end of its
+    /// `endobj`. Recorded before decryption is set up, as ranges rather than copies, so a
+    /// crafted table cannot make loading hold many copies of the same bytes.
+    raw_ranges: BTreeMap<ObjectId, Range<usize>>,
     /// Objects whose free entry in the final cross-reference table comes from a section whose
     /// `/XRefStm` could not be read. Such an entry may be a placeholder for an object in an object
     /// stream, so it does not keep that object out of its object stream.
     pub(crate) free_without_xref_stream: BTreeSet<u32>,
-    /// Object streams decoded while resolving compressed objects, keyed by
-    /// container number; `None` records one that failed to decode. Without it
-    /// every indirect `/Length` stored in an object stream re-reads and
-    /// re-decodes the whole container, which is quadratic in the number of
-    /// such streams.
-    object_streams: Mutex<HashMap<u32, Option<Arc<ObjectStream>>>>,
+    /// Object streams decoded at most once per container, caching success or failure.
+    object_streams: Mutex<HashMap<u32, ObjectStreamSlot>>,
     /// Puts the objects on the calling thread (`Some(false)`) or rayon's pool
     /// (`Some(true)`) whatever the document's size.
     #[cfg(all(test, feature = "rayon"))]
     parallel: Option<bool>,
+}
+
+/// A shared limit for the decoded bytes used to load one or more PDF documents.
+#[derive(Clone, Debug)]
+pub struct DecompressionBudget {
+    limit: usize,
+    // None records an exceeded limit even when a lenient path skips an object.
+    remaining: Arc<Mutex<Option<usize>>>,
+}
+
+impl DecompressionBudget {
+    /// Create a budget with the given byte limit. Clones use the same allowance.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            remaining: Arc::new(Mutex::new(Some(limit))),
+        }
+    }
+
+    /// Decode a stream after loading, charging its decoded bytes to this same budget.
+    /// Both the caller's per-stream maximum and the shared remaining allowance apply.
+    pub fn decode_stream(&self, stream: &Stream, max_output: usize) -> Result<Vec<u8>> {
+        self.decode(Some(max_output), |limit, produced| {
+            stream.decode_filters_tracked(limit, produced)
+        })
+    }
+
+    /// Run `decode(limit, produced)` under the shared byte budget, charging completed output
+    /// on success and the bytes emitted in `produced` on failure.
+    fn decode(
+        &self, max_output: Option<usize>, decode: impl FnOnce(Option<usize>, &mut usize) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        // Serialize decoders sharing a budget so concurrent streams cannot each exceed `remaining`.
+        let mut allowance = self.remaining.lock().unwrap();
+        let remaining = allowance.ok_or_else(|| self.limit_error())?;
+        let limit = max_output.map_or(remaining, |limit| limit.min(remaining));
+        let mut produced = 0usize;
+        match decode(Some(limit), &mut produced) {
+            Ok(decoded) => {
+                *allowance = remaining.checked_sub(decoded.len());
+                allowance.ok_or_else(|| self.limit_error())?;
+                Ok(decoded)
+            }
+            Err(Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) if limit == remaining => {
+                *allowance = None;
+                Err(self.limit_error())
+            }
+            // Charge failed work by bytes produced rather than wiping out the whole budget.
+            Err(error) => match remaining.checked_sub(produced) {
+                Some(left) => {
+                    *allowance = Some(left);
+                    Err(error)
+                }
+                None => {
+                    *allowance = None;
+                    Err(self.limit_error())
+                }
+            },
+        }
+    }
+
+    fn limit_error(&self) -> Error {
+        DecompressError::MemoryLimitExceeded { limit: self.limit }.into()
+    }
+}
+
+/// The number of objects parsed while loading one document, against
+/// [`LoadOptions::max_objects`]. Shared by the threads of a parallel load.
+#[derive(Debug)]
+pub(crate) struct ObjectCounter {
+    limit: usize,
+    parsed: AtomicUsize,
+    limit_hit: AtomicBool,
+}
+
+impl ObjectCounter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            parsed: AtomicUsize::new(0),
+            limit_hit: AtomicBool::new(false),
+        }
+    }
+
+    /// Add `count` to the parsed total, returning `false` once the limit is exceeded or refused.
+    pub(crate) fn charge(&self, count: usize) -> bool {
+        if self.limit_hit.load(Ordering::Relaxed) {
+            return false;
+        }
+        // CAS instead of deprecated `fetch_update` or above-MSRV `try_update`.
+        let mut parsed = self.parsed.load(Ordering::Relaxed);
+        loop {
+            let total = parsed.saturating_add(count);
+            match self
+                .parsed
+                .compare_exchange_weak(parsed, total, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    let exceeded = total > self.limit;
+                    if exceeded {
+                        self.limit_hit.store(true, Ordering::Relaxed);
+                    }
+                    return !exceeded;
+                }
+                Err(current) => parsed = current,
+            }
+        }
+    }
+
+    /// Mark the limit as exceeded without counting unparsed objects.
+    pub(crate) fn refuse(&self) -> Error {
+        self.limit_hit.store(true, Ordering::Relaxed);
+        self.limit_error()
+    }
+
+    /// How many more objects may be parsed.
+    pub(crate) fn remaining(&self) -> usize {
+        if self.exceeded() {
+            0
+        } else {
+            self.limit.saturating_sub(self.parsed.load(Ordering::Relaxed))
+        }
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.limit_hit.load(Ordering::Relaxed) || self.parsed.load(Ordering::Relaxed) > self.limit
+    }
+
+    pub(crate) fn limit_error(&self) -> Error {
+        Error::ObjectLimitExceeded { limit: self.limit }
+    }
+}
+
+// Carries an indirect `/Length` decompression limit error past nom's error type to the
+// innermost enclosing `_indirect_object` on the same thread.
+thread_local! {
+    static STREAM_LENGTH_LIMIT_ERROR: RefCell<Option<DecompressError>> = const { RefCell::new(None) };
+}
+
+type CachedObjectStreamResult = std::result::Result<Arc<ObjectStream>, CachedObjectStreamError>;
+type ObjectStreamSlot = Arc<OnceLock<CachedObjectStreamResult>>;
+
+/// Cached decode failure; non-limit errors report as `InvalidObjectStream`.
+#[derive(Debug, Clone)]
+enum CachedObjectStreamError {
+    Decompress(DecompressError),
+    ObjectLimitExceeded { limit: usize },
+    Other(String),
+}
+
+impl CachedObjectStreamError {
+    fn from_error(error: Error) -> Self {
+        match error {
+            Error::Decompress(err) => Self::Decompress(err),
+            Error::ObjectLimitExceeded { limit } => Self::ObjectLimitExceeded { limit },
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn to_error(&self, container: u32) -> Error {
+        match self {
+            Self::Decompress(err) => Error::Decompress(err.clone()),
+            Self::ObjectLimitExceeded { limit } => Error::ObjectLimitExceeded { limit: *limit },
+            Self::Other(message) => {
+                Error::InvalidObjectStream(format!("object stream {container} 0 R failed to decode: {message}"))
+            }
+        }
+    }
+}
+
+fn cached_stream_result(cached: &CachedObjectStreamResult, container: u32) -> Result<Arc<ObjectStream>> {
+    cached.clone().map_err(|err| err.to_error(container))
+}
+
+fn is_load_limit_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::ObjectLimitExceeded { .. } | Error::Decompress(DecompressError::MemoryLimitExceeded { .. })
+    )
 }
 
 /// The objects that `xref` lists as free.
@@ -403,6 +589,11 @@ const MIN_PARALLEL_BYTES: usize = 1 << 20;
 pub const MAX_BRACKET: usize = 100;
 
 pub const MAX_NESTING_DEPTH: usize = 100;
+
+/// Objects [`Reader::get_object`] may be resolving at once, one inside another. Small enough
+/// that this many objects, each holding a dictionary nested [`MAX_NESTING_DEPTH`] deep, still
+/// fit a 2 MiB stack in a debug build.
+const MAX_RESOLUTION_DEPTH: usize = 16;
 
 /// Cap on reconstructed cross-reference entries, bounding memory on hostile inputs.
 const MAX_RECONSTRUCTED_OBJECTS: usize = 1_000_000;
@@ -542,13 +733,112 @@ impl<'a> Reader<'a> {
             password: options.password,
             strict: options.strict,
             max_decompressed_size: options.max_decompressed_size,
+            decompression_budget: options.decompression_budget,
+            object_counter: options.max_objects.map(|limit| Arc::new(ObjectCounter::new(limit))),
             force_reconstruct: options.force_reconstruct,
             normal_offsets: Vec::new(),
+            raw_ranges: BTreeMap::new(),
             free_without_xref_stream: BTreeSet::new(),
             object_streams: Mutex::default(),
             #[cfg(all(test, feature = "rayon"))]
             parallel: None,
         }
+    }
+
+    fn decode_with_budget(&self, decode: impl FnOnce(Option<usize>, &mut usize) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+        let Some(budget) = &self.decompression_budget else {
+            return decode(self.max_decompressed_size, &mut 0);
+        };
+        budget.decode(self.max_decompressed_size, decode)
+    }
+
+    /// Record a `/Length` decompression limit error for the enclosing object parse on this thread.
+    pub(crate) fn record_stream_length_limit_error(&self, error: &DecompressError) {
+        STREAM_LENGTH_LIMIT_ERROR.with(|slot| *slot.borrow_mut() = Some(error.clone()));
+    }
+
+    pub(crate) fn take_stream_length_limit_error(&self) -> Option<DecompressError> {
+        STREAM_LENGTH_LIMIT_ERROR.with(|slot| slot.borrow_mut().take())
+    }
+
+    /// Fail if loading has used up the decompression budget or parsed more objects than
+    /// [`LoadOptions::max_objects`] allows. Lenient paths skip an object that fails to load,
+    /// so these limits are checked again after them.
+    fn check_load_limits(&self) -> Result<()> {
+        if let Some(counter) = &self.object_counter
+            && counter.exceeded()
+        {
+            return Err(counter.limit_error());
+        }
+        if let Some(budget) = &self.decompression_budget
+            && budget.remaining.lock().unwrap().is_none()
+        {
+            return Err(budget.limit_error());
+        }
+        Ok(())
+    }
+
+    /// See [`ObjectStream::from_decoded`] for `may_split`.
+    fn decode_object_stream(&self, stream: &Stream, may_split: bool) -> Result<ObjectStream> {
+        let contents = self.decode_with_budget(|limit, produced| stream.decode_filters_tracked(limit, produced))?;
+        ObjectStream::from_decoded(stream, &contents, self.object_counter(), may_split)
+    }
+
+    /// The counter of parsed objects, when [`LoadOptions::max_objects`] is set.
+    pub(crate) fn object_counter(&self) -> Option<&ObjectCounter> {
+        self.object_counter.as_deref()
+    }
+
+    pub(crate) fn decode_xref_stream(&self, stream: Stream) -> Result<(Xref, Dictionary)> {
+        let compressed = stream.is_compressed();
+        let data = self.decode_with_budget(|limit, produced| {
+            if compressed {
+                stream.decode_filters_tracked(limit, produced)
+            } else {
+                Ok(stream.content.clone())
+            }
+        })?;
+        let mut stream = stream;
+        if compressed {
+            stream.set_plain_content(data);
+        } else {
+            stream.content = data;
+        }
+        decode_xref_stream_with_limit(stream, None)
+    }
+
+    /// Open `buffer` for incremental loading via [`Self::load_object`] or [`Self::get_object`].
+    /// Reads only the header, cross-reference data and trailer up front, honoring size and
+    /// byte budgets and `options.password` (`options.filter` is ignored). Loaded objects are
+    /// returned to the caller rather than stored in `document.objects` (aside from `/Encrypt`).
+    pub fn open(buffer: &'a [u8], options: LoadOptions) -> Result<Self> {
+        let mut reader = Self::with_options(buffer, options);
+        reader.document.version = reader.read_trailer()?;
+        if reader.document.trailer.get(b"Encrypt").is_ok() {
+            reader.setup_encryption_for_metadata()?;
+        }
+        Ok(reader)
+    }
+
+    /// Read the header, the cross-reference data and the trailer, and return the version.
+    fn read_trailer(&mut self) -> Result<String> {
+        let ReaderBootstrap {
+            version,
+            xref_start,
+            reference_table,
+            trailer,
+        } = self.read_bootstrap()?;
+
+        // The id a later `save` numbers from is the highest object the file
+        // *defines*, not the highest slot its table mentions: a revision that
+        // deletes its top object leaves `/Size` where it was (see
+        // `normalize_declared_size`), and stepping over the emptied slot would
+        // renumber saved output purely because something was deleted.
+        self.document.max_id = reference_table.max_id();
+        self.document.xref_start = xref_start;
+        self.document.trailer = trailer;
+        self.set_reference_table(reference_table);
+        Ok(version)
     }
 
     /// Read metadata (title and page count) without loading the entire document.
@@ -572,7 +862,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_bootstrap(&mut self) -> Result<ReaderBootstrap> {
-        let offset = self.buffer.windows(5).position(|w| w == b"%PDF-").unwrap_or(0);
+        let offset = Self::header_offset(self.buffer);
         self.buffer = &self.buffer[offset..];
 
         let version = parser::header(self.buffer, self.strict).ok_or(ParseError::InvalidFileHeader)?;
@@ -589,16 +879,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_metadata_once(&mut self) -> Result<PdfMetadata> {
-        let ReaderBootstrap {
-            version,
-            reference_table,
-            trailer,
-            ..
-        } = self.read_bootstrap()?;
-
-        self.set_reference_table(reference_table);
-        self.document.trailer = trailer;
-
+        let version = self.read_trailer()?;
         let encrypted = self.document.trailer.get(b"Encrypt").is_ok();
         // For encrypted PDFs, set up decryption so the Info dictionary can be read. Without a
         // usable password, report what we have rather than failing the whole call; callers
@@ -812,6 +1093,8 @@ impl<'a> Reader<'a> {
             self.load_objects_raw(filter_func)?;
         }
 
+        self.check_load_limits()?;
+
         // Object-stream members join `objects` after `max_id` was derived from the xref size,
         // so raise the ceiling to the highest loaded object.
         if let Some(&max_loaded_id) = self.document.objects.keys().next_back() {
@@ -827,18 +1110,28 @@ impl<'a> Reader<'a> {
             let options = LoadOptions {
                 password: self.password.clone(),
                 max_decompressed_size: self.max_decompressed_size,
+                decompression_budget: self.decompression_budget.clone(),
                 force_reconstruct: true,
                 ..LoadOptions::default()
             };
-            if let Ok(rebuilt) = Reader::with_options(self.buffer, options).read(None)
-                && rebuilt.xref_recovery == Some(XrefRecovery::Reconstructed)
-                && Self::page_tree_loaded(&rebuilt)
-            {
-                warn!("{UNREADABLE_PAGE_TREE}");
-                return Ok(rebuilt);
+            let mut rebuilt_reader = Reader::with_options(self.buffer, options);
+            // Keep counting toward the same allowance rather than granting a fresh budget.
+            rebuilt_reader.object_counter = self.object_counter.clone();
+            match rebuilt_reader.read(None) {
+                Ok(rebuilt)
+                    if rebuilt.xref_recovery == Some(XrefRecovery::Reconstructed)
+                        && Self::page_tree_loaded(&rebuilt) =>
+                {
+                    warn!("{UNREADABLE_PAGE_TREE}");
+                    return Ok(rebuilt);
+                }
+                // Limit errors must not be swallowed into a lenient fallback.
+                Err(error) if is_load_limit_error(&error) => return Err(error),
+                _ => {}
             }
         }
 
+        self.check_load_limits()?;
         Ok(self.document)
     }
 
@@ -846,23 +1139,32 @@ impl<'a> Reader<'a> {
     /// objects once all standard resolution fails. With `force_reconstruct`, rebuild first, and
     /// resolve only if the scan finds no usable trailer.
     fn load_xref_and_trailer(&mut self) -> Result<(Xref, Dictionary)> {
-        if self.force_reconstruct
-            && let Some(reconstructed) = self.reconstruct_xref_and_trailer()
-        {
-            warn!("rebuilt the cross-reference table by scanning for indirect objects, as requested");
-            return Ok(reconstructed);
+        self.check_load_limits()?;
+        if self.force_reconstruct {
+            let rebuilt = self.reconstruct_xref_and_trailer();
+            self.check_load_limits()?;
+            if let Some(rebuilt) = rebuilt {
+                warn!("rebuilt the cross-reference table by scanning for indirect objects, as requested");
+                return Ok(rebuilt);
+            }
         }
-        match crate::reader_extensions::resolve_xref_and_trailer(self) {
+        let resolved = crate::reader_extensions::resolve_xref_and_trailer(self);
+        self.check_load_limits()?;
+        match resolved {
             Ok(resolved) => Ok(resolved),
             // The scan already found nothing usable.
             Err(err) if self.force_reconstruct => Err(err),
-            Err(err) => match self.reconstruct_xref_and_trailer() {
-                Some(reconstructed) => {
-                    warn!("cross-reference resolution failed ({err}); recovered by scanning for indirect objects");
-                    Ok(reconstructed)
+            Err(err) => {
+                let rebuilt = self.reconstruct_xref_and_trailer();
+                self.check_load_limits()?;
+                match rebuilt {
+                    Some(rebuilt) => {
+                        warn!("cross-reference resolution failed ({err}); recovered by scanning for indirect objects");
+                        Ok(rebuilt)
+                    }
+                    None => Err(err),
                 }
-                None => Err(err),
-            },
+            }
         }
     }
 
@@ -871,8 +1173,8 @@ impl<'a> Reader<'a> {
     /// in a file that lost or gained bytes that data can point past the objects it names, so the
     /// catalog or the root of the page tree does not load although the objects are all there.
     ///
-    /// An encrypted document that waits for its password has no objects to load yet, which is
-    /// not damage.
+    /// An encrypted document that waits for its password cannot read its object streams yet,
+    /// which is not damage.
     fn should_rebuild(&self, recovery: Option<XrefRecovery>) -> bool {
         let needs_password = self.document.trailer.has(b"Encrypt") && self.encryption_state.is_none();
         !self.strict && !self.force_reconstruct && !needs_password && recovery != Some(XrefRecovery::Reconstructed)
@@ -907,7 +1209,7 @@ impl<'a> Reader<'a> {
         matches!(kids, Some(Object::Array(_)))
     }
 
-    fn load_encrypted_document(&mut self, _filter_func: Option<FilterFunc>) -> Result<()> {
+    fn load_encrypted_document(&mut self, filter_func: Option<FilterFunc>) -> Result<()> {
         // First, extract all raw object bytes without parsing
         let entries: Vec<_> = self
             .document
@@ -918,14 +1220,22 @@ impl<'a> Reader<'a> {
             .collect();
 
         let mut object_streams = Vec::new();
+        // Find every `endobj` once, so locating the end of each object is a binary search instead
+        // of a scan that can run to the end of the file for every entry.
+        let endobjs = find_all(self.buffer, b"endobj");
 
         for (obj_num, entry) in entries {
             match entry {
-                XrefEntry::Normal { offset, .. } => {
-                    if let Ok((obj_id, raw_bytes)) = self.extract_raw_object(offset as usize) {
-                        self.raw_objects.insert(obj_id, raw_bytes);
+                XrefEntry::Normal { offset, generation } => match self.raw_object_range(offset as usize, &endobjs) {
+                    Ok((obj_id, range)) => {
+                        if self.strict && obj_id != (obj_num, generation) {
+                            return Err(Error::ObjectIdMismatch);
+                        }
+                        self.raw_ranges.insert(obj_id, range);
                     }
-                }
+                    Err(error) if self.strict => return Err(error),
+                    Err(_) => {}
+                },
                 XrefEntry::Compressed { container, index } => {
                     // Store compressed object info for later processing
                     object_streams.push((obj_num, container, index));
@@ -939,7 +1249,10 @@ impl<'a> Reader<'a> {
         self.parse_encryption_dictionary()?;
 
         if self.authenticate_and_setup_encryption(false)?.is_none() {
-            return Ok(());
+            // Keep the objects, still encrypted, for `Document::decrypt`.
+            self.load_objects_raw(filter_func)?;
+            // The filter must not remove the dictionary that `decrypt` reads.
+            return self.parse_encryption_dictionary();
         }
 
         if let Some(ref state) = self.encryption_state {
@@ -950,21 +1263,39 @@ impl<'a> Reader<'a> {
                 .ok()
                 .and_then(|o| o.as_reference().ok());
 
-            for (obj_id, raw_bytes) in &self.raw_objects {
+            let raw_ranges = std::mem::take(&mut self.raw_ranges);
+            for (obj_id, range) in raw_ranges {
                 if let Some(enc_ref) = encrypt_ref
-                    && *obj_id == enc_ref
+                    && obj_id == enc_ref
                 {
                     continue;
                 }
 
-                if let Ok((id, mut obj)) = self.parse_raw_object(raw_bytes) {
-                    // Keep the partial object, but do not drop the error silently.
-                    if let Err(error) = encryption::decrypt_object(state, *obj_id, &mut obj) {
-                        log::warn!("object {obj_id:?} could not be fully decrypted: {error}");
-                    }
-
-                    self.document.objects.insert(id, obj);
+                let (id, mut obj) = match self.parse_raw_object(&self.buffer[range]) {
+                    Ok(parsed) => parsed,
+                    Err(error) if is_load_limit_error(&error) || self.strict => return Err(error),
+                    Err(_) => continue,
+                };
+                if self.strict && id != obj_id {
+                    return Err(Error::ObjectIdMismatch);
                 }
+
+                // Keep the partial object in lenient mode, but fail in strict mode.
+                if let Err(error) = encryption::decrypt_object(state, obj_id, &mut obj) {
+                    if self.strict {
+                        return Err(Error::Decryption(error));
+                    }
+                    log::warn!("object {obj_id:?} could not be fully decrypted: {error}");
+                }
+
+                // Apply the load filter to the decrypted object, as `load_objects_raw` does.
+                if let Some(filter_func) = filter_func
+                    && filter_func(id, &mut obj).is_none()
+                {
+                    continue;
+                }
+
+                self.document.objects.insert(id, obj);
             }
 
             let mut streams_to_process: std::collections::HashMap<u32, Vec<(u32, u16)>> =
@@ -980,16 +1311,28 @@ impl<'a> Reader<'a> {
                 if let Some(container_obj) = self.document.objects.get(&(container_id, 0))
                     && let Ok(stream) = container_obj.as_stream()
                 {
-                    match ObjectStream::new_with_limit(stream, self.max_decompressed_size) {
+                    match self.decode_object_stream(stream, true) {
                         Ok(object_stream) => {
                             for (obj_num, _index) in objects_in_stream {
                                 let obj_id = (obj_num, 0);
                                 if let Some(obj) = object_stream.objects.get(&obj_id) {
-                                    self.document.objects.insert(obj_id, obj.clone());
+                                    let mut obj = obj.clone();
+                                    if let Some(filter_func) = filter_func {
+                                        // Object-stream members keep what the filter returns, as
+                                        // in `load_objects_raw`.
+                                        if let Some((id, obj)) = filter_func(obj_id, &mut obj) {
+                                            self.document.objects.insert(id, obj);
+                                        }
+                                    } else {
+                                        self.document.objects.insert(obj_id, obj);
+                                    }
                                 }
                             }
                         }
-                        Err(error @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
+                        Err(
+                            error @ (Error::Decompress(DecompressError::MemoryLimitExceeded { .. })
+                            | Error::ObjectLimitExceeded { .. }),
+                        ) => {
                             return Err(error);
                         }
                         Err(error) => {
@@ -1076,16 +1419,46 @@ impl<'a> Reader<'a> {
         };
         let normal_offsets = &self.normal_offsets;
 
-        let entries_filter_map = |(xref_key, entry): (&_, &_)| -> Result<Option<(ObjectId, Object)>> {
+        // A malformed xref can mark many entries in use at one offset: one PDF had 1.9M entries
+        // pointing at the same object stream, and reading it once per entry exhausted memory.
+        // Every read of an offset yields the same object, so an offset is loaded only at its
+        // first entry, which keeps object-stream contents in their original order, and at its
+        // last entry, which alone returns the object so `objects` keeps its original winner.
+        // The entries between would only repeat identical work.
+        let mut offset_entries: HashMap<u32, (u32, u32)> = HashMap::new();
+        for (&id, entry) in &self.document.reference_table.entries {
             if let XrefEntry::Normal { offset, .. } = *entry {
+                offset_entries
+                    .entry(offset)
+                    .and_modify(|(_, last)| *last = id)
+                    .or_insert((id, id));
+            }
+        }
+
+        let entries_filter_map = |(&id, entry): (&u32, &XrefEntry)| -> Result<Option<(ObjectId, Object)>> {
+            // Once the object limit is passed, every later object would fail the same way.
+            if let Some(counter) = self.object_counter()
+                && counter.exceeded()
+            {
+                return Err(counter.limit_error());
+            }
+            if let XrefEntry::Normal { offset, generation } = *entry {
+                let (first_id, last_id) = offset_entries.get(&offset).copied().unwrap_or((id, id));
+                let (is_first, is_last) = (id == first_id, id == last_id);
+                if !is_first && !is_last {
+                    return Ok(None);
+                }
                 // read_object now handles decryption internally
                 let offset = offset as usize;
                 let next_index = normal_offsets.partition_point(|&next| next <= offset);
                 let next_object = normal_offsets.get(next_index).copied();
                 let end = self.object_end(offset, next_object);
-                let result = self.read_object_to(offset, end, None, &mut HashSet::new());
+                let expected_id = self.strict.then_some((id, generation));
+                let result = self.read_object_to(offset, end, expected_id, &mut HashSet::new());
                 let (object_id, mut object) = match result {
                     Ok(obj) => obj,
+                    // Resource limits apply even when malformed objects may be skipped.
+                    Err(e) if is_load_limit_error(&e) || matches!(e, Error::ObjectIdMismatch) => return Err(e),
                     Err(e) => {
                         if is_encrypted {
                             // Non-fatal even in strict mode: an encrypted object does not
@@ -1106,10 +1479,13 @@ impl<'a> Reader<'a> {
 
                 if let Ok(stream) = object.as_stream() {
                     if stream.dict.has_type(b"ObjStm") && !is_encrypted {
-                        let obj_stream = match ObjectStream::new_with_limit(stream, self.max_decompressed_size) {
+                        let obj_stream = match self.decode_object_stream(stream, true) {
                             Ok(obj_stream) => obj_stream,
                             // Resource limits apply even when malformed objects may be skipped.
-                            Err(e @ Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => return Err(e),
+                            Err(
+                                e @ (Error::Decompress(DecompressError::MemoryLimitExceeded { .. })
+                                | Error::ObjectLimitExceeded { .. }),
+                            ) => return Err(e),
                             // Not an encryption-related loss, so it obeys the same
                             // strict-mode policy as any other load error.
                             Err(e) => {
@@ -1134,7 +1510,7 @@ impl<'a> Reader<'a> {
                                 .collect()
                         };
                         if !objects.is_empty() {
-                            object_streams.lock().unwrap().push((*xref_key, objects));
+                            object_streams.lock().unwrap().push((id, objects));
                         }
                     } else if stream.content.is_empty() {
                         let mut zero_length_streams = zero_length_streams.lock().unwrap();
@@ -1142,7 +1518,7 @@ impl<'a> Reader<'a> {
                     }
                 }
 
-                Ok(Some((object_id, object)))
+                Ok(is_last.then_some((object_id, object)))
             } else {
                 Ok(None)
             }
@@ -1230,8 +1606,8 @@ impl<'a> Reader<'a> {
                 Ok(length) => Ok(length),
                 // s7.3.8.2 requires an integer /Length, but some producers write a real ("42.");
                 // accept one whose value is integral and in range.
-                Err(err) => match obj.as_f32() {
-                    Ok(value) if value.fract() == 0.0 && value >= -(2f32.powi(63)) && value < 2f32.powi(63) => {
+                Err(err) => match obj.as_f64() {
+                    Ok(value) if value.fract() == 0.0 && value >= -(2f64.powi(63)) && value < 2f64.powi(63) => {
                         Ok(value as i64)
                     }
                     _ => Err(err),
@@ -1272,41 +1648,74 @@ impl<'a> Reader<'a> {
         object_stream.objects.get(&id).cloned().ok_or(Error::MissingXrefEntry)
     }
 
-    /// Decode object stream `container` once per load and reuse it afterwards.
-    ///
-    /// The result depends only on the buffer, the cross-reference table and
-    /// the decompression limit, all fixed while the reader lives, so caching it
-    /// changes nothing but the cost. The lock is not held while decoding: two
-    /// threads may decode the same container, and both get the same result.
-    ///
-    /// A reference cycle is the one failure that is not cached: it depends on
-    /// the caller's resolution path in `already_seen`, not on the container,
-    /// and a caller coming by another path may read the same container fine.
+    /// Decode object stream `container` once and reuse its result or failure afterwards.
+    /// Decoding is single-flighted in the shared slot so budgets are charged once; failures
+    /// that depend on the caller's resolution path happen before entering the slot.
     fn object_stream(&self, container: u32, already_seen: &mut HashSet<ObjectId>) -> Result<Arc<ObjectStream>> {
-        if let Some(cached) = self.object_streams.lock().unwrap().get(&container) {
-            return cached
-                .clone()
-                .ok_or_else(|| Error::InvalidObjectStream(format!("object stream {container} 0 R failed to decode")));
+        let existing = self.object_streams.lock().unwrap().get(&container).cloned();
+        if let Some(cached) = existing.as_ref().and_then(|slot| slot.get()) {
+            return cached_stream_result(cached, container);
         }
-        let decoded = self
-            .get_object((container, 0), already_seen)
-            .and_then(|object| ObjectStream::new_with_limit(object.as_stream()?, self.max_decompressed_size))
-            .map(Arc::new);
-        if !matches!(decoded, Err(Error::ReferenceCycle(_))) {
+
+        let object = self.get_object((container, 0), already_seen)?;
+        // An unresolved indirect `/Length` leaves an empty positioned stream; do not decode
+        // or cache that path-dependent result as if it were an empty container.
+        if object.as_stream().is_ok_and(|stream| {
+            stream.start_position.is_some() && matches!(stream.dict.get(b"Length"), Ok(Object::Reference(_)))
+        }) {
+            return Err(Error::InvalidObjectStream(format!(
+                "object stream {container} 0 R has an unresolved /Length on this resolution path"
+            )));
+        }
+        let stream = object.as_stream()?;
+        // Create the shared slot only after path-dependent checks so failures above leave no entry.
+        let slot = existing.unwrap_or_else(|| {
             self.object_streams
                 .lock()
                 .unwrap()
-                .insert(container, decoded.as_ref().ok().cloned());
-        }
-        decoded
+                .entry(container)
+                .or_insert_with(|| Arc::new(OnceLock::new()))
+                .clone()
+        });
+        let cached = slot.get_or_init(|| {
+            // Other workers of a parallel load may be waiting for this slot, so decode on this
+            // thread alone.
+            self.decode_object_stream(stream, false)
+                .map(Arc::new)
+                .map_err(CachedObjectStreamError::from_error)
+        });
+        cached_stream_result(cached, container)
     }
 
+    /// Read one object by ID without a caller-supplied resolution set.
+    pub fn load_object(&self, id: ObjectId) -> Result<Object> {
+        self.get_object(id, &mut HashSet::new())
+    }
+
+    /// Read one object along the resolution path `already_seen`. Caller-supplied entries
+    /// are treated as ancestors; entries added here are removed before returning.
     pub fn get_object(&self, id: ObjectId, already_seen: &mut HashSet<ObjectId>) -> Result<Object> {
-        if already_seen.contains(&id) {
+        if !already_seen.insert(id) {
             warn!("reference cycle detected resolving object {} {}", id.0, id.1);
             return Err(Error::ReferenceCycle(id));
         }
-        already_seen.insert(id);
+
+        let result = self.get_object_in_path(id, already_seen);
+        already_seen.remove(&id);
+        let object = result?;
+        self.check_load_limits()?;
+        Ok(object)
+    }
+
+    fn get_object_in_path(&self, id: ObjectId, already_seen: &mut HashSet<ObjectId>) -> Result<Object> {
+        // Bound indirect `/Length` and object-stream hops so chains cannot overflow the stack.
+        if already_seen.len() > MAX_RESOLUTION_DEPTH {
+            warn!(
+                "reference chain deeper than {MAX_RESOLUTION_DEPTH} resolving object {} {}",
+                id.0, id.1
+            );
+            return Err(Error::ReferenceLimit);
+        }
 
         if let Some(entry) = self.document.reference_table.get(id.0)
             && matches!(entry, XrefEntry::Compressed { .. })
@@ -1336,12 +1745,12 @@ impl<'a> Reader<'a> {
 
     fn parse_encryption_dictionary(&mut self) -> Result<()> {
         if let Ok(encrypt_ref) = self.document.trailer.get(b"Encrypt").and_then(|o| o.as_reference()) {
-            if self.raw_objects.is_empty() {
+            if self.raw_ranges.is_empty() {
                 let offset = self.get_offset(encrypt_ref)?;
                 let (_, encrypt_obj) = self.read_object(offset as usize, Some(encrypt_ref), &mut HashSet::new())?;
                 self.document.objects.insert(encrypt_ref, encrypt_obj);
-            } else if let Some(raw_bytes) = self.raw_objects.get(&encrypt_ref)
-                && let Ok((_, obj)) = self.parse_raw_object(raw_bytes)
+            } else if let Some(range) = self.raw_ranges.get(&encrypt_ref)
+                && let Ok((_, obj)) = self.parse_raw_object(&self.buffer[range.clone()])
             {
                 self.document.objects.insert(encrypt_ref, obj);
             }
@@ -1390,7 +1799,10 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn extract_raw_object(&mut self, offset: usize) -> Result<(ObjectId, Vec<u8>)> {
+    /// Locate the object whose header is at `offset`: its id and the byte range from the header
+    /// to the end of the first `endobj` after it. `endobjs` holds the sorted start of every
+    /// `endobj` in `buffer`.
+    fn raw_object_range(&self, offset: usize, endobjs: &[usize]) -> Result<(ObjectId, Range<usize>)> {
         if offset > self.buffer.len() {
             return Err(Error::InvalidOffset(offset));
         }
@@ -1412,22 +1824,19 @@ impl<'a> Reader<'a> {
         if pos + 3 > slice.len() || &slice[pos..pos + 3] != b"obj" {
             return Err(Error::Parse(ParseError::InvalidXref));
         }
-        let body_start = pos + 3;
-
-        // Find "endobj"
-        let end_pos = find_from(slice, body_start, b"endobj").map_or(0, |end| end + b"endobj".len());
+        // Find the first "endobj" after the header.
+        let body_start = offset + pos + 3;
+        let next = endobjs.partition_point(|&start| start < body_start);
 
         // A truncated file may lack the keyword. Returning the rest of the buffer
         // would claim the object runs to the end of the file, so reject it and let
         // the caller decide how much of the damage to tolerate.
-        if end_pos == 0 {
+        let Some(&end) = endobjs.get(next) else {
             return Err(Error::Parse(ParseError::InvalidXref));
-        }
+        };
 
-        // Extract raw object bytes (including header and trailer)
-        let raw_bytes = slice[0..end_pos].to_vec();
-
-        Ok(((obj_num, obj_gen), raw_bytes))
+        // The object's bytes, including header and trailer.
+        Ok(((obj_num, obj_gen), offset..end + b"endobj".len()))
     }
 
     fn read_object(
@@ -1788,7 +2197,8 @@ impl<'a> Reader<'a> {
             let Some(dict_start) = after_keyword.iter().position(|byte| !byte.is_ascii_whitespace()) else {
                 continue;
             };
-            let Ok((_, dict)) = parser::dictionary(&after_keyword[dict_start..]) else {
+            let Ok((_, dict)) = parser::dictionary_with_budget(&after_keyword[dict_start..], self.object_counter())
+            else {
                 continue;
             };
             if dict
@@ -1870,7 +2280,7 @@ impl<'a> Reader<'a> {
             if !stream.dict.has_type(b"XRef") {
                 continue;
             }
-            let (stream_xref, dictionary) = match decode_xref_stream_with_limit(stream, self.max_decompressed_size) {
+            let (stream_xref, dictionary) = match self.decode_xref_stream(stream) {
                 Ok(decoded) => decoded,
                 Err(Error::Decompress(DecompressError::MemoryLimitExceeded { .. })) => {
                     *over_limit = true;
@@ -2054,6 +2464,12 @@ impl<'a> Reader<'a> {
         Self::parse_object_header(input).is_some()
     }
 
+    /// Where the `%PDF-x.y` header starts. Offsets in the file count from there, so other bytes
+    /// before it do not matter.
+    pub(crate) fn header_offset(buffer: &[u8]) -> usize {
+        buffer.windows(5).position(|w| w == b"%PDF-").unwrap_or(0)
+    }
+
     pub(crate) fn get_xref_start(buffer: &[u8]) -> Result<usize> {
         // Like other readers, tolerate white-space padding (often NUL bytes) after `%%EOF` and
         // look for the marker within the last 1024 bytes of the rest.
@@ -2110,6 +2526,15 @@ fn scan_number<N: std::str::FromStr>(input: &[u8], mut pos: usize) -> Result<(N,
         .ok_or(Error::Parse(ParseError::InvalidXref))?;
 
     Ok((value, pos))
+}
+
+/// Start of every occurrence of `pattern` in `input`, in increasing order.
+fn find_all(input: &[u8], pattern: &[u8]) -> Vec<usize> {
+    input
+        .windows(pattern.len())
+        .enumerate()
+        .filter_map(|(pos, window)| (window == pattern).then_some(pos))
+        .collect()
 }
 
 /// The first index at or after `start` where `pattern` begins, or `None`.
@@ -3022,4 +3447,219 @@ fn sequential_and_parallel_loads_treat_a_malformed_object_alike() {
         assert_eq!(sequential.objects.len(), intact.objects.len() - 1);
         assert_same_document(&sequential, &parallel);
     }
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn raw_object_range_ends_at_the_first_endobj_after_the_header() {
+    let buffer = b"%PDF-1.7\n1 0 obj\n<< /A 1 >>\nendobj\n2 0 obj\n(text)\nendobj\n3 0 obj\n(no end)\n";
+    let reader = Reader::with_options(buffer, LoadOptions::default());
+    let endobjs = find_all(buffer, b"endobj");
+    let range = |header: &[u8]| {
+        let offset = find_from(buffer, 0, header).unwrap();
+        reader.raw_object_range(offset, &endobjs)
+    };
+
+    let (id, first) = range(b"1 0 obj").unwrap();
+    assert_eq!(id, (1, 0));
+    assert_eq!(&buffer[first], b"1 0 obj\n<< /A 1 >>\nendobj");
+    let (id, second) = range(b"2 0 obj").unwrap();
+    assert_eq!(id, (2, 0));
+    assert_eq!(&buffer[second], b"2 0 obj\n(text)\nendobj");
+    assert!(range(b"3 0 obj").is_err());
+}
+
+/// A catalog, an empty page tree, and an object stream that nothing refers to.
+#[cfg(all(test, not(feature = "async")))]
+fn pdf_with_unused_object_stream() -> Vec<u8> {
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
+        b"<< /Type /ObjStm /N 1 /First 4 /Length 11 >>\nstream\n4 0 [0 0 0]\nendstream".to_vec(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (number, object) in (1..).zip(objects) {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{number} 0 obj\n").bytes());
+        pdf.extend(object);
+        pdf.extend(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    let mut xref_data = Vec::new();
+    // 0: free; 1..=3: normal; 4: compressed in container 3 index 0; 5: xref stream itself.
+    xref_data.extend_from_slice(&[0, 0, 0, 0]);
+    for offset in &offsets {
+        let off = (*offset as u16).to_be_bytes();
+        xref_data.extend_from_slice(&[1, off[0], off[1], 0]);
+    }
+    xref_data.extend_from_slice(&[2, 0, 3, 0]);
+    let xref_off = (xref as u16).to_be_bytes();
+    xref_data.extend_from_slice(&[1, xref_off[0], xref_off[1], 0]);
+    pdf.extend(
+        format!(
+            "5 0 obj\n<< /Type /XRef /Size 6 /W [1 2 1] /Root 1 0 R /Length {} >>\nstream\n",
+            xref_data.len()
+        )
+        .bytes(),
+    );
+    pdf.extend(xref_data);
+    pdf.extend(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").bytes());
+    pdf
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn open_reads_only_the_objects_asked_for() {
+    let pdf = pdf_with_unused_object_stream();
+    assert!(Document::load_mem(&pdf).unwrap().objects.contains_key(&(4, 0)));
+
+    let reader = Reader::open(&pdf, LoadOptions::default()).unwrap();
+    assert_eq!(reader.document.version, "1.7");
+    let root = reader
+        .document
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .unwrap();
+    let catalog = reader.load_object(root).unwrap();
+    let pages = catalog
+        .as_dict()
+        .and_then(|c| c.get(b"Pages"))
+        .and_then(Object::as_reference)
+        .unwrap();
+    let pages = reader.load_object(pages).unwrap();
+    assert_eq!(
+        pages
+            .as_dict()
+            .and_then(|p| p.get(b"Count"))
+            .and_then(Object::as_i64)
+            .unwrap(),
+        0
+    );
+    assert!(reader.document.objects.is_empty());
+    assert!(reader.object_streams.lock().unwrap().is_empty());
+}
+
+/// A document of `count` streams whose `/Length` values are all in one object stream.
+#[cfg(all(test, not(feature = "async"), feature = "rayon"))]
+fn pdf_with_lengths_in_an_object_stream(count: u32) -> Vec<u8> {
+    let container = 3 + count;
+    let length_of = |stream: u32| container + 1 + stream;
+    let size = length_of(count);
+
+    let (mut index, mut members) = (String::new(), String::new());
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [] /Count 0 >>".to_string(),
+    ];
+    for stream in 0..count {
+        index.push_str(&format!("{} {} ", length_of(stream), members.len()));
+        members.push_str("4 ");
+        objects.push(format!(
+            "<< /Length {} 0 R >>\nstream\ntext\nendstream",
+            length_of(stream)
+        ));
+    }
+    objects.push(format!(
+        "<< /Type /ObjStm /N {count} /First {} /Length {} >>\nstream\n{index}{members}\nendstream",
+        index.len(),
+        index.len() + members.len()
+    ));
+
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    // Entries of 1, 4 and 2 bytes.
+    let mut entries = vec![0u8; 7];
+    for (number, object) in (1..).zip(objects) {
+        entries.push(1);
+        entries.extend((pdf.len() as u32).to_be_bytes());
+        entries.extend([0; 2]);
+        pdf.extend(format!("{number} 0 obj\n{object}\nendobj\n").bytes());
+    }
+    for stream in 0..count {
+        entries.push(2);
+        entries.extend(container.to_be_bytes());
+        entries.extend((stream as u16).to_be_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(
+        format!(
+            "{size} 0 obj\n<< /Type /XRef /W [1 4 2] /Size {size} /Root 1 0 R /Length {} >>\nstream\n",
+            entries.len()
+        )
+        .bytes(),
+    );
+    pdf.extend(entries);
+    pdf.extend(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").bytes());
+    pdf
+}
+
+#[cfg(all(test, not(feature = "async"), feature = "rayon"))]
+#[test]
+fn parallel_load_does_not_wait_for_its_own_object_stream() {
+    let count = 100;
+    let pdf = pdf_with_lengths_in_an_object_stream(count);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // A deadlocked load never returns, so load on another thread and give up waiting for it.
+    std::thread::spawn(move || {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        for _ in 0..100 {
+            let document = pool.install(|| Document::load_mem(&pdf)).unwrap();
+            for stream in 3..3 + count {
+                let content = &document
+                    .get_object((stream, 0))
+                    .and_then(Object::as_stream)
+                    .unwrap()
+                    .content;
+                assert_eq!(content, b"text");
+            }
+        }
+        sender.send(()).unwrap();
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the document should load");
+}
+
+#[cfg(all(test, not(feature = "async")))]
+#[test]
+fn object_stream_cache_skips_containers_failing_before_decode() {
+    let bodies = [
+        (1u32, "<< /Type /Catalog >>"),
+        (4, "<< /Length 999 0 R >>\nstream\nendstream"),
+        (5, "<< /Type /Pages >>"),
+    ];
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut offsets = BTreeMap::new();
+    for (number, body) in bodies {
+        offsets.insert(number, pdf.len());
+        pdf.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for number in 1..6 {
+        match offsets.get(&number) {
+            Some(offset) => pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes()),
+            None => pdf.extend_from_slice(b"0000000000 65535 f \n"),
+        }
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
+
+    let mut reader = Reader::open(&pdf, LoadOptions::default()).unwrap();
+    for (member, container) in [(61, 99), (62, 4), (63, 5)] {
+        reader
+            .document
+            .reference_table
+            .entries
+            .insert(member, XrefEntry::Compressed { container, index: 0 });
+    }
+
+    // 61's container is absent, 62's has an unresolvable /Length, and 63's is not a stream.
+    for member in [61, 62, 63] {
+        assert!(
+            reader.load_object((member, 0)).is_err(),
+            "member {member} unexpectedly loaded"
+        );
+    }
+    assert!(reader.object_streams.lock().unwrap().is_empty());
 }

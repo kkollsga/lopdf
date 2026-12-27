@@ -1551,7 +1551,7 @@ fn corrupt_marker(mut pdf: Vec<u8>, marker: &[u8]) -> Vec<u8> {
 }
 
 fn assert_scalar_preflight_bounds_retained(input: &[u8]) {
-    let object = crate::parser::direct_object(input)
+    let object = crate::parser::direct_object(input, None)
         .unwrap_or_else(|| panic!("direct-object corpus entry did not parse: {input:?}"));
     let measured = scalar_object_retained_bytes(&object);
     let preflight = scalar_ast_preflight(input)

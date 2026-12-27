@@ -86,6 +86,10 @@ pub enum Error {
     /// This might indicate a reference loop.
     #[error("dereferencing object reached limit, may indicate a reference cycle")]
     ReferenceLimit,
+    /// Loading parsed more objects than [`LoadOptions::max_objects`](crate::LoadOptions::max_objects)
+    /// allows. Array elements, dictionary values and object stream members each count as one.
+    #[error("loading parsed more than {limit} objects")]
+    ObjectLimitExceeded { limit: usize },
     /// Traversal of the document's object graph (e.g. a `/Kids`, `/First`, or `/Parent` chain)
     /// exceeded the supported nesting depth.
     /// This might indicate a reference cycle or a maliciously deep structure.
@@ -130,7 +134,7 @@ pub enum Error {
     InvalidEncodingDifferenceGlyph { name: String },
 }
 
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Clone)]
 pub enum DecompressError {
     #[error("decoding ASCII85 failed: {0}")]
     Ascii85(&'static str),

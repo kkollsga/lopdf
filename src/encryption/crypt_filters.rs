@@ -4,7 +4,6 @@ use super::rc4::Rc4;
 use crate::ObjectId;
 use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use md5::{Digest as _, Md5};
-use rand::RngExt as _;
 
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
@@ -58,6 +57,14 @@ fn md5_object_key(extended_key: &[u8], file_key_len: usize) -> Vec<u8> {
     Md5::digest(extended_key)[..key_len].to_vec()
 }
 
+/// `Rc4::new` asserts that the key is 1 to 256 bytes long.
+fn rc4_with_key(key: &[u8]) -> Result<Rc4, DecryptionError> {
+    if key.is_empty() || key.len() > 256 {
+        return Err(DecryptionError::InvalidKeyLength);
+    }
+    Ok(Rc4::new(key))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Rc4CryptFilter;
 
@@ -71,11 +78,11 @@ impl CryptFilter for Rc4CryptFilter {
     }
 
     fn encrypt(&self, key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
-        Ok(Rc4::new(key).encrypt(plaintext))
+        Ok(rc4_with_key(key)?.encrypt(plaintext))
     }
 
     fn decrypt(&self, key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, DecryptionError> {
-        Ok(Rc4::new(key).decrypt(ciphertext))
+        Ok(rc4_with_key(key)?.decrypt(ciphertext))
     }
 }
 
@@ -108,10 +115,10 @@ macro_rules! aes_cbc_crypt_filter {
                 // combined.
                 let mut ciphertext = Vec::with_capacity(16 + ciphertext_len);
 
-                // Generate random numbers to populate the initialization vector.
-                let mut rng = rand::rng();
+                // Populate the initialization vector from the operating system's RNG rather than a
+                // userspace generator, which would repeat its output in a forked child process.
                 let mut iv = [0u8; 16];
-                rng.fill(&mut iv);
+                getrandom::fill(&mut iv)?;
 
                 // Combine the IV and the plaintext.
                 ciphertext.extend_from_slice(&iv);

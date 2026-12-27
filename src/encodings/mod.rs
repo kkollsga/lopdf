@@ -9,7 +9,6 @@ pub use self::mappings::*;
 use crate::Error;
 use crate::Object;
 use crate::Result;
-use crate::parser_aux::substr;
 use cmap::ToUnicodeCMap;
 use encoding_rs::UTF_16BE;
 use indexmap::IndexMap;
@@ -70,6 +69,42 @@ const UNICODE_PREDEFINED_CMAPS: &[&[u8]] = &[
     b"UniKS-UTF16-H",
     b"UniKS-UTF16-V",
 ];
+
+/// The legacy multi-byte charset whose codes a predefined CJK CMap reads (ISO 32000-1,
+/// Table 118), for CMaps whose character codes are that charset's byte sequences.
+/// Decoding the codes with the charset gives the text a font with such a CMap shows
+/// when it has no `/ToUnicode` CMap. Vertical (`-V`) CMaps use the same codes.
+fn legacy_cjk_cmap_charset(name: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let base = name.strip_suffix(b"-H").or_else(|| name.strip_suffix(b"-V"))?;
+    match base {
+        b"GB-EUC" | b"GBpc-EUC" | b"GBK-EUC" | b"GBKp-EUC" => Some(encoding_rs::GBK),
+        b"GBK2K" => Some(encoding_rs::GB18030),
+        b"B5pc" | b"HKscs-B5" | b"ETen-B5" | b"ETenms-B5" => Some(encoding_rs::BIG5),
+        b"EUC" => Some(encoding_rs::EUC_JP),
+        b"83pv-RKSJ" | b"90ms-RKSJ" | b"90msp-RKSJ" | b"90pv-RKSJ" | b"Add-RKSJ" => Some(encoding_rs::SHIFT_JIS),
+        b"KSC-EUC" | b"KSCms-UHC" | b"KSCms-UHC-HW" | b"KSCpc-EUC" => Some(encoding_rs::EUC_KR),
+        _ => None,
+    }
+}
+
+/// Encode text in the decoding charset, skipping characters it cannot represent.
+fn encode_legacy_cjk_cmap_text(charset: &'static encoding_rs::Encoding, text: &str, out: &mut Vec<u8>) {
+    use encoding_rs::EncoderResult;
+
+    let mut encoder = charset.new_encoder();
+    let mut input = text;
+    let mut buffer = [0u8; 1024];
+    loop {
+        let (result, read, written) = encoder.encode_from_utf8_without_replacement(input, &mut buffer, true);
+        out.extend_from_slice(&buffer[..written]);
+        input = &input[read..];
+        match result {
+            EncoderResult::InputEmpty => break,
+            EncoderResult::OutputFull => continue,
+            EncoderResult::Unmappable(ch) => log::warn!("Skipping character {ch:?} not in legacy CJK encoding"),
+        }
+    }
+}
 
 pub enum Encoding<'a> {
     OneByteEncoding(&'a CodedCharacterSet),
@@ -190,10 +225,18 @@ impl OwnedEncoding {
     /// Fails if the CMap can't be parsed. `Document` then uses `/Encoding` alone, and a caller should too.
     pub fn for_simple_font_text(to_unicode: Vec<u8>, font_encoding: Option<&OwnedEncoding>) -> Result<Self> {
         let cmap = ToUnicodeCMap::parse_forward_only(to_unicode)?;
-        let cmap = cmap.for_simple_font_forward_only(|code| {
-            let mut text = String::new();
-            font_encoding?.write_to_string(&[code], &mut text).ok()?;
-            Some(text.encode_utf16().collect())
+        let cmap = cmap.for_simple_font_forward_only(|code| match font_encoding {
+            Some(encoding) if matches!(encoding.kind, OwnedEncodingKind::Simple(_)) => {
+                // Simple fonts only accept the predefined one-byte encodings; any other name
+                // falls back to StandardEncoding, matching `Dictionary::base_encoding`.
+                Some(STANDARD_ENCODING[code as usize].map_or_else(Vec::new, |glyph| vec![glyph.utf16_code_unit()]))
+            }
+            Some(encoding) => {
+                let mut text = String::new();
+                encoding.write_to_string(&[code], &mut text).ok()?;
+                Some(text.encode_utf16().collect())
+            }
+            None => STANDARD_ENCODING[code as usize].map(|glyph| vec![glyph.utf16_code_unit()]),
         });
         Ok(Self {
             kind: OwnedEncodingKind::UnicodeMap(cmap),
@@ -296,7 +339,13 @@ fn write_simple_to_string(name: &[u8], bytes: &[u8], out: &mut String) -> Result
             Ok(())
         }
         b"WinAnsiEncoding" => bytes_to_string(&WIN_ANSI_ENCODING, bytes, out),
-        _ => Err(Error::CharacterEncoding),
+        name => match legacy_cjk_cmap_charset(name) {
+            Some(charset) => {
+                out.push_str(charset.decode_without_bom_handling(bytes).0.as_ref());
+                Ok(())
+            }
+            None => Err(Error::CharacterEncoding),
+        },
     }
 }
 
@@ -376,9 +425,8 @@ impl Encoding<'_> {
             }
             Self::SimpleEncoding(b"WinAnsiEncoding") => write_to_bytes(&WIN_ANSI_ENCODING, text, out),
             Self::UnicodeMapEncoding(unicode_map) => {
-                let mut i = 0;
-                while i < text.chars().count() {
-                    let current_unicode_seq: Vec<u16> = substr(text, i, 1).encode_utf16().collect();
+                for c in text.chars() {
+                    let current_unicode_seq: Vec<u16> = c.encode_utf16(&mut [0u16; 2]).to_vec();
 
                     if let Some(entries) = unicode_map.get_source_codes_for_unicode(&current_unicode_seq) {
                         if let Some(entry) = entries.first() {
@@ -409,12 +457,15 @@ impl Encoding<'_> {
                             "Unicode sequence {current_unicode_seq:04X?} not found in ToUnicode CMap, skipping."
                         );
                     }
-                    i += 1;
                 }
             }
-            Self::SimpleEncoding(_) => {
-                debug!("Unknown encoding used to encode text {self:?}");
-                out.extend_from_slice(text.as_bytes());
+            Self::SimpleEncoding(name) => {
+                if let Some(charset) = legacy_cjk_cmap_charset(name) {
+                    encode_legacy_cjk_cmap_text(charset, text, out);
+                } else {
+                    debug!("Unknown encoding used to encode text {self:?}");
+                    out.extend_from_slice(text.as_bytes());
+                }
             }
             Self::Differences(differences) => {
                 differences.string_to_bytes(text, out);
@@ -545,7 +596,7 @@ mod tests {
     #[test]
     fn owned_unicode_rejects_the_same_malformed_cmap_as_borrowed_parser() {
         for malformed in [
-            b"1 beginbfchar\n<01> <0041>\n".to_vec(),
+            b"not a cmap\n".to_vec(),
             b"begincmap\n1 beginbfrange\n<02> <01> <0041>\nendbfrange\nendcmap\n".to_vec(),
         ] {
             let borrowed = ToUnicodeCMap::parse(malformed.clone()).unwrap_err();
@@ -768,9 +819,48 @@ mod tests {
     }
 
     #[test]
-    fn non_unicode_predefined_cmap_is_still_unsupported() {
-        let decoded = Encoding::SimpleEncoding(b"90ms-RKSJ-H").bytes_to_string(&[0x82, 0xA0]);
-        assert!(matches!(decoded, Err(Error::CharacterEncoding)));
+    fn legacy_cjk_predefined_cmaps_decode_with_their_charset() {
+        let cases: [(&[u8], &[u8], &str); 8] = [
+            (b"KSCms-UHC-H", &[0xC7, 0xD1, 0xB1, 0xDB, 0x41], "한글A"),
+            (b"KSC-EUC-V", &[0xB0, 0xA1], "가"),
+            (b"90ms-RKSJ-H", &[0x82, 0xA0, 0x41], "あA"),
+            (b"EUC-H", &[0xA4, 0xA2], "あ"),
+            (b"GBK-EUC-H", &[0xD6, 0xD0, 0xCE, 0xC4], "中文"),
+            (b"GBK2K-H", &[0xD6, 0xD0], "中"),
+            (b"B5pc-H", &[0xA4, 0xA4, 0xA4, 0xE5], "中文"),
+            (b"ETen-B5-V", &[0xA4, 0xA4], "中"),
+        ];
+        for (name, bytes, expected) in cases {
+            let encoding = Encoding::SimpleEncoding(name);
+            let decoded = encoding.bytes_to_string(bytes);
+            assert_eq!(decoded.unwrap(), expected, "{}", String::from_utf8_lossy(name));
+            assert_eq!(
+                encoding.string_to_bytes(expected),
+                bytes,
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_cjk_predefined_cmaps_skip_unmappable_characters_on_encode() {
+        let encoding = Encoding::SimpleEncoding(b"KSCms-UHC-H");
+        let bytes = encoding.string_to_bytes("한😀글");
+        assert_eq!(encoding.bytes_to_string(&bytes).unwrap(), "한글");
+    }
+
+    #[test]
+    fn other_non_unicode_predefined_cmaps_are_still_unsupported() {
+        // CNS-EUC (EUC-TW) and the ISO-2022 style `H`/`V` CMaps have no decoder here.
+        for name in [b"CNS-EUC-H".as_slice(), b"H", b"V"] {
+            let decoded = Encoding::SimpleEncoding(name).bytes_to_string(&[0x30, 0x22]);
+            assert!(
+                matches!(decoded, Err(Error::CharacterEncoding)),
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+        }
     }
 
     #[test]

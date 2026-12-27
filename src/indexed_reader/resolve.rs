@@ -784,7 +784,7 @@ impl IndexedReader {
             })?
             .reserved_bytes(false);
         let mut ast_charge = permit.reserve(id, ast_bound, "object-stream-member-ast")?;
-        let object = crate::parser::direct_object(member).ok_or_else(|| IndexedReaderError::ObjectStreamMember {
+        let object = crate::parser::direct_object(member, None).ok_or_else(|| IndexedReaderError::ObjectStreamMember {
             id,
             container: container_id,
             index,

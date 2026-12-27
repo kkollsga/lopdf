@@ -3,10 +3,9 @@ use super::{Bookmark, Dictionary, Object, ObjectId};
 use crate::encryption::crypt_filters::*;
 use crate::encryption::{self, EncryptionState, PasswordAlgorithm};
 use crate::xobject::PdfImage;
-use crate::xref::{Xref, XrefRecovery, XrefType};
+use crate::xref::{Xref, XrefEntry, XrefRecovery, XrefType};
 use crate::{DecompressError, Error, Linearization, ObjectStream, Result, Stream};
 use log::debug;
-use std::cmp::max;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str;
 use std::sync::Arc;
@@ -457,6 +456,9 @@ impl Document {
         // document as it was.
         let object_id = self.try_new_object_id()?;
 
+        // Their objects are in the document, so the object streams it was loaded from are out of date.
+        self.objects.retain(|_, object| !Self::is_object_stream(object));
+
         for (&id, obj) in self.objects.iter_mut() {
             encryption::encrypt_object(state, id, obj)?;
         }
@@ -513,7 +515,7 @@ impl Document {
         // Add the objects from the object streams now that they have been decrypted.
         let mut object_streams = vec![];
 
-        for object in self.objects.values() {
+        for (&(container, _), object) in &self.objects {
             let Ok(stream) = object.as_stream() else {
                 continue;
             };
@@ -528,7 +530,15 @@ impl Document {
 
             // TODO: Is insert and replace intended behavior?
             // See https://github.com/J-F-Liu/lopdf/issues/160 for more info
-            object_streams.extend(obj_stream.objects);
+            // As when loading, a copy that the cross-reference table places elsewhere, or
+            // lists as free, is out of date.
+            object_streams.extend(obj_stream.objects.into_iter().filter(|((number, _), _)| {
+                match self.reference_table.get(*number) {
+                    Some(XrefEntry::Compressed { container: current, .. }) => *current == container,
+                    Some(XrefEntry::Free | XrefEntry::UnusableFree) => false,
+                    _ => true,
+                }
+            }));
         }
 
         // Only add entries, but never replace entries
@@ -1163,27 +1173,9 @@ impl Iterator for PageTreeIter<'_> {
     /// `/Count`, it is the document's assertion rather than a fact: a node under-declaring
     /// its subtree can be walked past it, so no caller may treat it as a bound on the yields.
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let kids = self.kids.unwrap_or(&[]);
-
-        let nb_pages: usize = kids
-            .iter()
-            .chain(self.stack.iter().flat_map(|(kids, _)| kids.iter()))
-            .map(|kid| {
-                if let Ok(dict) = kid.as_reference().and_then(|id| self.doc.get_dictionary(id)) {
-                    if let Ok(b"Pages") = dict.get_type() {
-                        let count = dict.get_deref(b"Count", self.doc).and_then(Object::as_i64).unwrap_or(0);
-                        // Don't let page count go backwards in case of an invalid document.
-                        max(0, count) as usize
-                    } else {
-                        1
-                    }
-                } else {
-                    1
-                }
-            })
-            .sum();
-
-        (0, Some(nb_pages))
+        // `/Count` is an untrusted claim, so report no lower bound. Each yielded
+        // item spends at least one `iter_limit`, bounding what remains.
+        (0, Some(self.iter_limit))
     }
 }
 
@@ -1380,15 +1372,14 @@ mod page_tree_tests {
         assert_eq!(yielded as u32, PAGES);
         assert_eq!(lower, 0);
         assert!(lower <= yielded, "a lower bound the walk does not reach");
-        // The upper bound stays the sum of the `/Count`s pending, which is what `collect`
-        // reserves against — here the doubled figure, because that is what the tree asserts
-        // about itself.
-        assert_eq!(upper, Some(2 * PAGES as usize));
+        // The upper bound is capped by `iter_limit` (the document's object count), never trusting
+        // a claimed `/Count` that can exceed the real page tree.
+        assert_eq!(upper, Some(document.objects.len()));
         assert!(upper.unwrap() >= yielded);
 
-        // An ordinary tree is bounded the same way, and its bound is tight.
+        // An ordinary tree is bounded the same way.
         let plain = deep_and_broad_page_tree(8);
-        assert_eq!(plain.page_iter().size_hint(), (0, Some(8)));
+        assert_eq!(plain.page_iter().size_hint(), (0, Some(plain.objects.len())));
         assert_eq!(plain.page_iter().count(), 8);
     }
 

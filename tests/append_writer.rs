@@ -846,7 +846,7 @@ fn a_caller_mistake_is_refused_before_it_reaches_the_file() {
 
     let id = writer.allocate().unwrap();
     assert!(matches!(
-        writer.write_object(id, &Object::Real(f32::NAN)),
+        writer.write_object(id, &Object::Real(f64::NAN)),
         Err(AppendError::InvalidObject { .. })
     ));
     assert!(matches!(

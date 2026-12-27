@@ -74,7 +74,7 @@ pub use linearization::Linearization;
 pub use load_options::{DEFAULT_MAX_DECOMPRESSED_SIZE, FilterFunc, LoadOptions};
 pub use object_stream::{MAX_SELECTED_OBJECT_STREAM_MEMBERS, ObjectStream, ObjectStreamBuilder, ObjectStreamConfig};
 pub use outlines::Outline;
-pub use reader::{PdfMetadata, Reader};
+pub use reader::{DecompressionBudget, PdfMetadata, Reader};
 pub use save_options::{SaveOptions, SaveOptionsBuilder};
 pub use scalar_budget::{
     BoundedObject, BoundedScalar, BoundedStream, BoundedStreamContent, ScalarResolutionPermit, ScalarResolutionStats,
