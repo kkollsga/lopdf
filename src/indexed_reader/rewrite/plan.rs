@@ -488,8 +488,11 @@ impl<'c> Plan<'c> {
     }
 
     /// Whether anything is there to refer to. A stale entry that points at nothing is found out when it's loaded.
+    /// Includes `self.live` because `emit` removes newly added streams from `self.objects` as it writes them in
+    /// object-number order, before higher-numbered dictionaries referencing those streams are scrubbed.
     fn exists(&self, number: u32) -> bool {
-        self.objects.contains_key(&number)
+        self.live.get(number)
+            || self.objects.contains_key(&number)
             || matches!(
                 self.view.index.locations.get(&number),
                 Some(ObjectLocation64::Normal { .. } | ObjectLocation64::Compressed { .. })

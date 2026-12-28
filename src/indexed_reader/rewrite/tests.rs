@@ -642,3 +642,79 @@ fn rewrite_max_output_bytes_aborts_before_writing_past_limit() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rewrite_preserves_references_to_earlier_added_streams() {
+    let dir = std::env::temp_dir().join(format!("lopdf-rewrite-added-stream-ref-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.pdf");
+    let dst = dir.join("dst.pdf");
+
+    let mut doc = crate::Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(&src).unwrap();
+
+    let reader = IndexedReader::open(crate::source::FileSource::open(&src).unwrap()).unwrap();
+    let mut page_dict = match reader.resolve_object(page_id).unwrap() {
+        Object::Dictionary(d) => d,
+        other => panic!("expected page dict, got {other:?}"),
+    };
+    rewrite_atomically(&reader, AppendDestination::NewFile(&dst), RewriteOptions::new(), |changes| {
+        // Allocate a stream FIRST (lower object number), then a dictionary referencing it (higher object number).
+        let stream_id = changes.add_object(Object::Stream(Stream::new(dictionary! {}, b"cmap-data".to_vec())))?;
+        let holder_id = changes.add_object(Object::Dictionary(dictionary! {
+            "Type" => "Font",
+            "ToUnicode" => stream_id,
+        }))?;
+        assert!(holder_id.0 > stream_id.0);
+        page_dict.set(
+            "Resources",
+            Object::Dictionary(dictionary! {
+                "Font" => dictionary! { "FNew" => holder_id },
+            }),
+        );
+        changes.write_object(page_id, Object::Dictionary(page_dict.clone()))?;
+        Ok(())
+    })
+    .unwrap();
+
+    let out = IndexedReader::open(crate::source::FileSource::open(&dst).unwrap()).unwrap();
+    let out_page = match out.resolve_object(page_id).unwrap() {
+        Object::Dictionary(d) => d,
+        other => panic!("expected page dict, got {other:?}"),
+    };
+    let resources = out_page.get(b"Resources").unwrap().as_dict().unwrap();
+    let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
+    let fnew_ref = fonts.get(b"FNew").unwrap().as_reference().unwrap();
+    let fnew = match out.resolve_object(fnew_ref).unwrap() {
+        Object::Dictionary(d) => d,
+        other => panic!("expected font dict, got {other:?}"),
+    };
+    let tu_ref = fnew
+        .get(b"ToUnicode")
+        .expect("reference to lower-numbered added stream must not be scrubbed")
+        .as_reference()
+        .unwrap();
+    let tu = match out.resolve_object(tu_ref).unwrap() {
+        Object::Stream(s) => s,
+        other => panic!("expected stream, got {other:?}"),
+    };
+    assert_eq!(tu.content, b"cmap-data");
+    let _ = std::fs::remove_dir_all(&dir);
+}
