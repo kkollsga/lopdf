@@ -442,6 +442,38 @@ impl sealed::Sealed for TemporaryOutput<'_> {}
 #[cfg(any(unix, windows))]
 impl AppendOutput for TemporaryOutput<'_> {}
 
+/// Temporary output with an inline byte cap so bounded rewrites abort before writing oversized payloads to disk.
+#[cfg(any(unix, windows))]
+pub(super) struct LimitedTemporaryOutput<'f> {
+    pub(super) file: &'f mut std::fs::File,
+    pub(super) written: u64,
+    pub(super) limit: u64,
+    pub(super) exceeded: &'f mut bool,
+}
+
+#[cfg(any(unix, windows))]
+impl Write for LimitedTemporaryOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(bytes.len() as u64);
+        if next > self.limit {
+            *self.exceeded = true;
+            return Err(std::io::Error::other("output exceeded caller byte limit"));
+        }
+        let n = self.file.write(bytes)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl sealed::Sealed for LimitedTemporaryOutput<'_> {}
+#[cfg(any(unix, windows))]
+impl AppendOutput for LimitedTemporaryOutput<'_> {}
+
 /// An incremental update being written. For a file on disk, use [`append_atomically`], which handles all of this and hands you a
 /// writer. Otherwise, build one with [`new`](Self::new) over memory, write objects, and call [`finish`](Self::finish).
 ///
@@ -651,23 +683,17 @@ impl<'r, W: AppendOutput> AppendWriter<'r, W> {
         self.check_writable(id)?;
         check_dictionary(id, dict, 1)?;
         if let Some(state) = self.reader.index.encryption_state.as_ref() {
-            let encrypted_len = crypto::encrypted_stream_length(state, dict, length)
-                .map_err(|_| AppendError::Encrypted)?;
+            let encrypted_len =
+                crypto::encrypted_stream_length(state, dict, length).map_err(|_| AppendError::Encrypted)?;
             let mut encrypted_dict = dict.clone();
-            crypto::encrypt_dictionary(state, id, &mut encrypted_dict)
-                .map_err(|_| AppendError::Encrypted)?;
+            crypto::encrypt_dictionary(state, id, &mut encrypted_dict).map_err(|_| AppendError::Encrypted)?;
             let start = self.begin_object(id)?;
             self.emit_stream_head(id, &encrypted_dict, encrypted_len)?;
             let mut buffer = vec![0_u8; COPY_CHUNK_BYTES];
-            let copy_result = crypto::copy_encrypted_from_reader(
-                state,
-                id,
-                dict,
-                length,
-                content,
-                &mut buffer,
-                |bytes| self.emit(bytes),
-            );
+            let copy_result =
+                crypto::copy_encrypted_from_reader(state, id, dict, length, content, &mut buffer, |bytes| {
+                    self.emit(bytes)
+                });
             match copy_result {
                 Ok(_) => {}
                 Err(crypto::StreamCopyError::LengthMismatch) => {

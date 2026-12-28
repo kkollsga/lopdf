@@ -89,7 +89,7 @@ impl Plan<'_> {
                 })
                 .collect(),
         );
-        if kept.is_empty() {
+        if kept.is_empty() && !matches!(self.planned_page_count()?, Some(count) if count > 0) {
             return Err(RewriteError::NoPagesLeft);
         }
         let mut catalog = self.peek_dict(self.root)?.ok_or(RewriteError::InvalidRoot)?;
@@ -977,9 +977,16 @@ impl Plan<'_> {
             previous = Some((old_index, range_at));
             new_index += 1;
         }
-        let mut tree = Dictionary::new();
-        tree.set("Nums", Object::Array(nums));
-        catalog.set("PageLabels", Object::Dictionary(tree));
+        if nums.is_empty() {
+            if let Some(number) = reference(catalog, b"PageLabels") {
+                self.dead.set(number);
+            }
+            catalog.remove(b"PageLabels");
+        } else {
+            let mut tree = Dictionary::new();
+            tree.set("Nums", Object::Array(nums));
+            catalog.set("PageLabels", Object::Dictionary(tree));
+        }
         self.report.page_labels_rebuilt = true;
         Ok(())
     }

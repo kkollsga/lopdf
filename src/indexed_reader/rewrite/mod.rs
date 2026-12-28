@@ -152,6 +152,8 @@ pub enum RewriteError {
     ObjectNumberTooLarge { number: u64, limit: u32 },
     #[error("too much work for one rewrite: {what} is over {limit}")]
     WorkLimitExceeded { what: &'static str, limit: u64 },
+    #[error("the rewritten output exceeded the caller's limit of {limit} bytes")]
+    OutputTooLarge { limit: u64 },
     #[error("this document's {what} has more than {limit} entries")]
     StructureTooLarge { what: &'static str, limit: u64 },
     #[error("object {id:?} isn't in this file and wasn't reserved with allocate()")]
@@ -739,6 +741,7 @@ pub struct RewriteOptions<'h> {
     policy: RewritePolicy,
     prepare: Option<PrepareReplacement<'h>>,
     allow_breaking_hard_links: bool,
+    max_output_bytes: Option<u64>,
 }
 
 #[cfg(any(unix, windows))]
@@ -770,6 +773,13 @@ impl<'h> RewriteOptions<'h> {
     /// whatever it was meant to remove, and this one gets the new file.
     pub fn allow_breaking_hard_links(mut self) -> Self {
         self.allow_breaking_hard_links = true;
+        self
+    }
+
+    /// Cap the total bytes written to the temporary output file; writing past `limit` aborts with
+    /// [`RewriteError::OutputTooLarge`] before committing or writing oversized payloads to disk.
+    pub fn max_output_bytes(mut self, limit: u64) -> Self {
+        self.max_output_bytes = Some(limit);
         self
     }
 }
@@ -866,7 +876,26 @@ where
     let permissions = super::append::final_permissions(reader, target);
     let (mut file, temporary) = super::append::TemporaryFile::create_beside(target, permissions.as_ref())?;
     step(RewriteStep::TemporaryCreated)?;
-    let (summary, written) = write_plan(reader, plan, TemporaryOutput { file: &mut file })?;
+    let (summary, written) = match options.max_output_bytes {
+        Some(limit) => {
+            let mut exceeded = false;
+            let result = write_plan(
+                reader,
+                plan,
+                super::append::LimitedTemporaryOutput {
+                    file: &mut file,
+                    written: 0,
+                    limit,
+                    exceeded: &mut exceeded,
+                },
+            );
+            if exceeded {
+                return Err(RewriteError::OutputTooLarge { limit });
+            }
+            result?
+        }
+        None => write_plan(reader, plan, TemporaryOutput { file: &mut file })?,
+    };
     step(RewriteStep::Written)?;
     file.sync_all()?;
     drop(file);

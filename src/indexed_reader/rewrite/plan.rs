@@ -239,7 +239,7 @@ impl Plan<'_> {
 
     /// Pages the new file will have, counted through the page tree as it'll be written, with what's gone already gone. Verification counts the
     /// written file the same way, so the two are compared like with like. `None` where the tree loops or runs too deep to count.
-    fn planned_page_count(&mut self) -> RewriteResult<Option<usize>> {
+    pub(super) fn planned_page_count(&mut self) -> RewriteResult<Option<usize>> {
         let root = self.root;
         let limit = self.view.options.page_tree_depth;
         count_pages(root, limit, |number| {
@@ -399,7 +399,11 @@ impl<'c> Plan<'c> {
             return Err(RewriteError::InvalidRoot);
         }
         for number in &removed_objects {
-            if reader.index.encrypt_object_id.is_some_and(|(enc_num, _)| enc_num == *number) {
+            if reader
+                .index
+                .encrypt_object_id
+                .is_some_and(|(enc_num, _)| enc_num == *number)
+            {
                 return Err(RewriteError::InvalidObject {
                     id: reader.index.encrypt_object_id.unwrap(),
                     reason: "the /Encrypt dictionary can't be removed in a rewrite",

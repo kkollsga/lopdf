@@ -467,3 +467,137 @@ fn resource_dictionaries_past_the_limit_are_reported() {
         "the removed page's content stayed and nothing said so: {report:?}"
     );
 }
+
+#[test]
+fn removing_all_original_pages_with_replacement_succeeds_in_place() {
+    let dir = std::env::temp_dir().join(format!("lopdf-replace-all-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("doc.pdf");
+    let mut doc = crate::Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    let info_id = doc.add_object(dictionary! {
+        "Title" => Object::string_literal("Keep Me"),
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.trailer.set("Info", info_id);
+    doc.save(&path).unwrap();
+
+    // Without replacement pages, removing every page is still refused.
+    let reader = IndexedReader::open(crate::source::FileSource::open(&path).unwrap()).unwrap();
+    let err = rewrite_atomically(
+        &reader,
+        AppendDestination::SameFile(&path),
+        RewriteOptions::new(),
+        |changes| {
+            changes.remove_page(0);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, RewriteError::NoPagesLeft),
+        "expected NoPagesLeft, got {err:?}"
+    );
+
+    // With a replacement page written into `/Pages`, in-place rewrite succeeds and preserves `/Info`.
+    let rewritten = rewrite_atomically(
+        &reader,
+        AppendDestination::SameFile(&path),
+        RewriteOptions::new(),
+        |changes| {
+            changes.remove_page(0);
+            let new_page = changes.add_object(Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 300.into(), 400.into()],
+            }))?;
+            changes.write_object(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![Object::Reference(new_page)],
+                    "Count" => 1,
+                }),
+            )?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(rewritten.reader.page_map().unwrap().len(), 1);
+    let info_ref = rewritten
+        .reader
+        .index
+        .trailer
+        .get(b"Info")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let info = rewritten.reader.resolve_object(info_ref).unwrap();
+    assert_eq!(
+        info.as_dict().unwrap().get(b"Title").unwrap().as_str().unwrap(),
+        b"Keep Me"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rewrite_max_output_bytes_aborts_before_writing_past_limit() {
+    let dir = std::env::temp_dir().join(format!("lopdf-max-out-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.pdf");
+    let dst = dir.join("dst.pdf");
+    let mut doc = crate::Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let stream_id = doc.add_object(Stream::new(dictionary! {}, vec![b'A'; 8192]));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Contents" => stream_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(&src).unwrap();
+
+    let reader = IndexedReader::open(crate::source::FileSource::open(&src).unwrap()).unwrap();
+    let err = rewrite_atomically(
+        &reader,
+        AppendDestination::NewFile(&dst),
+        RewriteOptions::new().max_output_bytes(512),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, RewriteError::OutputTooLarge { limit: 512 }),
+        "expected OutputTooLarge(512), got {err:?}"
+    );
+    assert!(!dst.exists(), "destination must not be created on limit failure");
+    let _ = std::fs::remove_dir_all(&dir);
+}
