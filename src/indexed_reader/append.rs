@@ -103,6 +103,8 @@ pub enum AppendError {
     ObjectNumberTooLarge { number: u64, limit: u32 },
     #[error("can't append: one update can hold at most {limit} objects")]
     TooManyObjects { limit: usize },
+    #[error("the appended output exceeded the caller's limit of {limit} bytes")]
+    OutputTooLarge { limit: u64 },
     #[error("object {id:?} isn't in this file and wasn't reserved with allocate()")]
     UnknownObject { id: crate::ObjectId },
     #[error("object {id:?} is free. Use a new number from allocate()")]
@@ -424,12 +426,26 @@ impl AppendOutput for std::io::Sink {}
 #[cfg(any(unix, windows))]
 pub struct TemporaryOutput<'f> {
     pub(super) file: &'f mut std::fs::File,
+    pub(super) written: u64,
+    pub(super) limit: Option<u64>,
+    pub(super) exceeded: Option<&'f std::cell::Cell<bool>>,
 }
 
 #[cfg(any(unix, windows))]
 impl Write for TemporaryOutput<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.file.write(bytes)
+        if let Some(limit) = self.limit {
+            let next = self.written.saturating_add(bytes.len() as u64);
+            if next > limit {
+                if let Some(flag) = self.exceeded {
+                    flag.set(true);
+                }
+                return Err(std::io::Error::other("output exceeded caller byte limit"));
+            }
+        }
+        let n = self.file.write(bytes)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1234,6 +1250,7 @@ impl AppendDestination<'_> {
 pub struct AppendOptions<'h> {
     prepare: Option<PrepareReplacement<'h>>,
     allow_breaking_hard_links: bool,
+    max_output_bytes: Option<u64>,
 }
 
 #[cfg(any(unix, windows))]
@@ -1263,6 +1280,13 @@ impl<'h> AppendOptions<'h> {
     /// update, which is why it's refused unless asked for.
     pub fn allow_breaking_hard_links(mut self) -> Self {
         self.allow_breaking_hard_links = true;
+        self
+    }
+
+    /// Cap total bytes written to the temporary file; writing past `limit` aborts with
+    /// [`AppendError::OutputTooLarge`] before writing oversized data or finishing the update.
+    pub fn max_output_bytes(mut self, limit: u64) -> Self {
+        self.max_output_bytes = Some(limit);
         self
     }
 }
@@ -1370,6 +1394,11 @@ where
     F: FnOnce(&mut AppendWriter<'_, TemporaryOutput<'_>>) -> AppendResult<()>,
 {
     reader.check_appendable()?;
+    if let Some(limit) = options.max_output_bytes
+        && reader.index.source_len > limit
+    {
+        return Err(AppendError::OutputTooLarge { limit });
+    }
     let seen = destination.check(reader)?;
     let target = destination.real_path()?;
     let target = target.as_path();
@@ -1390,14 +1419,32 @@ where
             (file, temporary, false)
         }
     };
+    let exceeded = std::cell::Cell::new(false);
     let summary = {
-        let mut writer = if cloned {
-            AppendWriter::over_copy(reader, TemporaryOutput { file: &mut file })?
-        } else {
-            AppendWriter::new(reader, TemporaryOutput { file: &mut file })?
+        let out = TemporaryOutput {
+            file: &mut file,
+            written: if cloned { reader.index.source_len } else { 0 },
+            limit: options.max_output_bytes,
+            exceeded: Some(&exceeded),
         };
-        build(&mut writer)?;
-        writer.finish()?
+        let result = (|| -> AppendResult<AppendSummary> {
+            let mut writer = if cloned {
+                AppendWriter::over_copy(reader, out)?
+            } else {
+                AppendWriter::new(reader, out)?
+            };
+            build(&mut writer)?;
+            writer.finish()
+        })();
+        match result {
+            Ok(summary) => summary,
+            Err(_) if exceeded.get() => {
+                return Err(AppendError::OutputTooLarge {
+                    limit: options.max_output_bytes.unwrap_or(0),
+                });
+            }
+            Err(error) => return Err(error),
+        }
     };
     file.sync_all()?;
     drop(file);

@@ -894,7 +894,16 @@ where
             }
             result?
         }
-        None => write_plan(reader, plan, TemporaryOutput { file: &mut file })?,
+        None => write_plan(
+            reader,
+            plan,
+            TemporaryOutput {
+                file: &mut file,
+                written: 0,
+                limit: None,
+                exceeded: None,
+            },
+        )?,
     };
     step(RewriteStep::Written)?;
     file.sync_all()?;

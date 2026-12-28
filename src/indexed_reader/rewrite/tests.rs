@@ -599,5 +599,46 @@ fn rewrite_max_output_bytes_aborts_before_writing_past_limit() {
         "expected OutputTooLarge(512), got {err:?}"
     );
     assert!(!dst.exists(), "destination must not be created on limit failure");
+
+    // AppendOptions::max_output_bytes also enforces an inline hard cap across headers, streams, and finish().
+    let small = dir.join("small.pdf");
+    let mut sdoc = crate::Document::with_version("1.7");
+    let spages_id = sdoc.new_object_id();
+    let spage_id = sdoc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => spages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+    });
+    sdoc.objects.insert(
+        spages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![spage_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let scatalog_id = sdoc.add_object(dictionary! { "Type" => "Catalog", "Pages" => spages_id });
+    sdoc.trailer.set("Root", scatalog_id);
+    sdoc.save(&small).unwrap();
+    let sreader = IndexedReader::open(crate::source::FileSource::open(&small).unwrap()).unwrap();
+    let app_dst = dir.join("app_dst.pdf");
+    let app_err = super::super::append::append_atomically(
+        &sreader,
+        AppendDestination::NewFile(&app_dst),
+        super::super::append::AppendOptions::new().max_output_bytes(sreader.index.source_len + 32),
+        |w| {
+            w.add_object(&Object::String(vec![b'X'; 512], crate::StringFormat::Literal))?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(app_err, AppendError::OutputTooLarge { .. }),
+        "expected AppendError::OutputTooLarge, got {app_err:?}"
+    );
+    assert!(
+        !app_dst.exists(),
+        "append destination must not be created on limit failure"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
